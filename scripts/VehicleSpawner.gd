@@ -1,33 +1,78 @@
 extends Node3D
 class_name VehicleSpawner
 
+# Traffic core: demand generation, car following and right of way. Holds no visual nodes,
+# so a second instance can run off-tree for background experiments. Always advance it with
+# a fixed time step (STEP) - results then depend only on the settings and the seed.
+
 const LANE_WIDTH: float = 3.5
 const SPAWN_DIST: float = 110.0
-const MAX_VEHICLES: int = 180
-const GRID_CELL: float = 16.0
+const MAX_VEHICLES: int = 600
+const STEP: float = 0.1
 
-# Live configurable simulation settings (1..10 lanes per direction, Signalized, Roundabout, Underpass, Overpass, or 3-Level Stack)
+# Car following (Intelligent Driver Model) and junction behaviour
+const JAM_GAP: float = 2.0           # bumper distance in a standing queue (m)
+const STOP_LINE_GAP: float = 0.5     # where the first vehicle stops, before the line
+const MAX_BRAKE: float = 8.5
+const COMMIT_DECEL: float = 3.0      # beyond this braking a driver goes instead of stopping
+const JERK_UP: float = 6.0
+const MARGIN_BEHIND: float = 0.5     # s after a conflicting vehicle has left the shared area
+const MARGIN_AHEAD: float = 1.3      # s before a conflicting vehicle gets there
+const MERGE_BEHIND: float = 0.9      # s behind / ahead of a vehicle when merging into its lane
+const MERGE_AHEAD: float = 1.9
+
+# Junction and demand settings
+var intersection_type: int = RoadBuilder.IntersectionType.SIGNALIZED
 var ns_lanes: int = 2
 var ew_lanes: int = 2
-var is_roundabout: bool = false
-var is_underpass: bool = false
-var is_overpass: bool = false
-var is_tri_level: bool = false
 var lane_enabled: Array[bool] = [true, true, true, true, true, true, true, true, true, true]
 var approach_enabled: Array[bool] = [true, true, true, true] # N, S, E, W
 var global_traffic_rate: float = 1.0
-var dir_traffic_mult: Array[float] = [1.0, 1.0, 1.0, 1.0]
-var left_turn_ratio: float = 0.22
+var volumes: Array[float] = [700.0, 700.0, 700.0, 700.0]     # demand per approach (veh/h)
+var left_turn_ratio: float = 0.20
 var right_turn_ratio: float = 0.20
+var random_seed: int = 1
 
-var spawn_timers: Array[float] = [0.4, 0.9, 1.4, 1.9]
 var active_vehicles: Array[SimVehicle] = []
-var _spatial_grid: Dictionary = {}
-var _in_box_vehicles: Array = []
+var sim_time: float = 0.0
+
+# Live counters, refreshed every step
+var waiting_by_dir: Array[int] = [0, 0, 0, 0]
+var entry_queue_by_dir: Array[int] = [0, 0, 0, 0] # wanted to enter but the road was full
+var delay_rate: float = 0.0        # vehicle-seconds lost per second, everyone included
+var arrived_total: int = 0
+var stalled_time: float = 0.0      # longest time a vehicle has stood still inside the junction
+
+var _net: RouteNetwork
+var _rng: Array[RandomNumberGenerator] = []
+var _ambulance_rng: RandomNumberGenerator = RandomNumberGenerator.new() # own stream: dispatching must not shift the demand
+var _next_arrival: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _entry_queue: Array[Array] = [[], [], [], []]
+var _lanes_in: Array[Array] = []    # [approach * 10 + lane] -> vehicles, first in line first
+var _lanes_out: Dictionary = {}     # exit_key -> vehicles, furthest first
+var _box: Array[SimVehicle] = []    # vehicles with right of way that have not left the junction
+var _box_by_route: Dictionary = {}  # SimRoute -> the vehicles of _box on it
+var _conflicts: Dictionary = {}     # SimRoute -> [[zones, vehicles], ...] against routes in use
+var _ambulances: Array[SimVehicle] = []
+var _next_seq: int = 1
+var _signal: PackedInt32Array = PackedInt32Array()
+var _det_queue: PackedInt32Array = PackedInt32Array([0, 0, 0, 0])
+var _det_lanes: PackedInt32Array = PackedInt32Array([0, 0, 0, 0])
+var _det_passed: PackedInt32Array = PackedInt32Array([0, 0, 0, 0])
+var _left_yields: PackedByteArray = PackedByteArray([0, 0, 0, 0])
+var _signals_off: bool = false      # roundabout or free flow
+var _lane_plan: Array = []          # [approach * 3 + turn] -> allowed lanes, best first
+var _left_lane: PackedByteArray = PackedByteArray([0, 0, 0, 0]) # inner lane reserved for lefts
+var _plan_protected: bool = false
+var _wait_points: Dictionary = {}
+var _warmup: Array[SimRoute] = []   # routes whose conflict tables are still to be built
+var _warm_i: int = 0
+var _warm_j: int = 0
+var _rtor: bool = true
 
 signal vehicle_passed(info: Dictionary)
 
-var _palette: Array[Color] = [
+const PALETTE: Array[Color] = [
 	Color(0.18, 0.48, 0.85),
 	Color(0.82, 0.20, 0.22),
 	Color(0.92, 0.93, 0.95),
@@ -38,716 +83,737 @@ var _palette: Array[Color] = [
 	Color(0.55, 0.60, 0.66)
 ]
 
+func _init() -> void:
+	_lanes_in.resize(40)
+	for i in range(40):
+		_lanes_in[i] = []
+	_signal.resize(12)
+	restart()
+
+# Same settings + same seed + restart() = same run.
+func restart() -> void:
+	clear_all_vehicles()
+	sim_time = 0.0
+	arrived_total = 0
+	_next_seq = 1
+	_ambulance_rng.seed = hash(Vector2i(random_seed, 4))
+	_rng.clear()
+	for a in range(4):
+		var r := RandomNumberGenerator.new()
+		r.seed = hash(Vector2i(random_seed, a))
+		_rng.append(r)
+		_next_arrival[a] = _exp_sample(r)
+
 func clear_all_vehicles() -> void:
-	for v in active_vehicles:
-		if is_instance_valid(v):
-			remove_child(v)
-			v.queue_free()
 	active_vehicles.clear()
-	_spatial_grid.clear()
-	_in_box_vehicles.clear()
+	_box.clear()
+	_box_by_route.clear()
+	_conflicts.clear()
+	_ambulances.clear()
+	_lanes_out.clear()
+	for l in _lanes_in:
+		l.clear()
+	for a in range(4):
+		_entry_queue[a].clear()
+		waiting_by_dir[a] = 0
+		entry_queue_by_dir[a] = 0
+	delay_rate = 0.0
+	stalled_time = 0.0
+
+# Call after changing the junction type or lane counts. Routes are tied to the geometry, so
+# vehicles cannot carry over.
+func apply_geometry() -> void:
+	var net := RouteNetwork.obtain(intersection_type, ns_lanes, ew_lanes)
+	if net != _net:
+		_net = net
+		clear_all_vehicles()
+	_lane_plan.clear()
+
+# Call after closing lanes or approaches: whoever is still upstream there disappears.
+func apply_closures() -> void:
+	_lane_plan.clear()
+	for a in range(4):
+		for l in range(10):
+			if approach_enabled[a] and lane_enabled[l]:
+				continue
+			var lane: Array = _lanes_in[a * 10 + l]
+			for i in range(lane.size() - 1, -1, -1):
+				var v: SimVehicle = lane[i]
+				if v.clearance == SimVehicle.Clearance.NONE:
+					lane.remove_at(i)
+					active_vehicles.erase(v)
+					_ambulances.erase(v)
+		if not approach_enabled[a]:
+			_entry_queue[a].clear()
 
 func get_waiting_counts_by_dir() -> Array[int]:
-	var counts: Array[int] = [0, 0, 0, 0]
-	for v in active_vehicles:
-		if is_instance_valid(v) and v.is_waiting:
-			counts[v.approach_idx] += 1
-	return counts
+	return waiting_by_dir
+
+func demand_vph(approach: int) -> float:
+	return volumes[approach] * global_traffic_rate if approach_enabled[approach] else 0.0
 
 func get_active_emergency_approach() -> int:
-	var best_app := -1
-	var best_dist := 9999.0
-	for v in active_vehicles:
-		if is_instance_valid(v) and v.is_emergency and not v.is_underpass and not v.has_passed_intersection:
-			var d := v.stop_progress - v.progress
-			if d < best_dist:
-				best_dist = d
-				best_app = v.approach_idx
-	return best_app
+	var best := -1
+	var best_dist := INF
+	for v in _ambulances:
+		if v.route == null or v.route.free_flow:
+			continue
+		var d := v.route.stop_progress - v.progress
+		if v.rear() < v.route.exit_progress and d < best_dist:
+			best_dist = d
+			best = v.approach_idx
+	return best
 
 func spawn_ambulance(preferred_approach: int = -1) -> bool:
 	var candidates: Array[int] = []
-	if preferred_approach >= 0 and preferred_approach < 4 and approach_enabled[preferred_approach]:
-		candidates.append(preferred_approach)
-	else:
-		for a in range(4):
-			if approach_enabled[a]:
-				candidates.append(a)
-		candidates.shuffle()
-
-	for app in candidates:
-		var is_ns := (app == 0 or app == 1)
-		var l_cnt := ns_lanes if is_ns else ew_lanes
-		var open_lanes: Array[int] = []
-		for l in range(l_cnt):
-			if l < lane_enabled.size() and lane_enabled[l]:
-				open_lanes.append(l)
-		if open_lanes.is_empty():
-			continue
-		var chosen_lane: int = open_lanes[0]
-		var path_data := _build_path(app, chosen_lane, TrafficController.TurnType.STRAIGHT)
-		var pts: PackedVector3Array = path_data["points"]
-		var spawn_pos: Vector3 = pts[0]
-
-		var blocked := false
-		for other in active_vehicles:
-			if is_instance_valid(other) and other.position.distance_squared_to(spawn_pos) < 64.0:
-				blocked = true
-				break
-		if blocked:
-			continue
-
-		var veh := SimVehicle.new()
-		add_child(veh)
-		veh.setup(
-			app,
-			chosen_lane,
-			TrafficController.TurnType.STRAIGHT,
-			pts,
-			path_data["stop_progress"],
-			path_data["exit_progress"],
-			SimVehicle.VehicleKind.AMBULANCE,
-			Color.WHITE,
-			is_roundabout,
-			path_data["ring_radius"],
-			bool(path_data.get("is_underpass", false))
-		)
-		active_vehicles.append(veh)
-		return true
-	return false
-
-func _rebuild_spatial_grid() -> void:
-	_spatial_grid.clear()
-	_in_box_vehicles.clear()
-	for v in active_vehicles:
-		if not is_instance_valid(v) or v.finished:
-			continue
-		var cx := int(floorf(v.position.x / GRID_CELL))
-		var cz := int(floorf(v.position.z / GRID_CELL))
-		var key := Vector2i(cx, cz)
-		if not _spatial_grid.has(key):
-			_spatial_grid[key] = []
-		_spatial_grid[key].append(v)
-		# Track vehicles approaching/inside the intersection or roundabout box
-		if v.progress <= v.exit_box_progress and (v.stop_progress - v.progress) < 16.0:
-			_in_box_vehicles.append(v)
-
-func _get_nearby_vehicles(pos: Vector3) -> Array:
-	var cx := int(floorf(pos.x / GRID_CELL))
-	var cz := int(floorf(pos.z / GRID_CELL))
-	var result: Array = []
-	for dx in range(-1, 2):
-		for dz in range(-1, 2):
-			var key := Vector2i(cx + dx, cz + dz)
-			if _spatial_grid.has(key):
-				result.append_array(_spatial_grid[key])
-	return result
-
-func step_simulation(delta: float, traffic_ctrl: TrafficController) -> void:
 	for a in range(4):
-		if not approach_enabled[a]:
+		if approach_enabled[a] and not _open_lanes(a).is_empty() and (preferred_approach < 0 or preferred_approach == a):
+			candidates.append(a)
+	if candidates.is_empty():
+		return false
+	var app: int = candidates[_ambulance_rng.randi() % candidates.size()]
+	var v := SimVehicle.new()
+	v.setup_driver(_ambulance_rng, SimVehicle.VehicleKind.AMBULANCE, Color(0.96, 0.97, 0.99))
+	v.approach_idx = app
+	v.turn_type = TrafficController.TurnType.STRAIGHT
+	v.arrival_time = sim_time
+	_entry_queue[app].push_front(v)
+	return true
+
+# ------------------------------------------------------------------------------
+# Demand
+# ------------------------------------------------------------------------------
+static func _exp_sample(rng: RandomNumberGenerator) -> float:
+	return -log(maxf(1e-6, 1.0 - rng.randf()))
+
+func _generate_arrivals(dt: float) -> void:
+	for a in range(4):
+		var vph := demand_vph(a)
+		if vph <= 0.0:
 			continue
-		var rate: float = global_traffic_rate * dir_traffic_mult[a]
-		if rate <= 0.02:
-			continue
+		_next_arrival[a] -= dt * vph / 3600.0
+		while _next_arrival[a] <= 0.0:
+			_next_arrival[a] += _exp_sample(_rng[a])
+			_entry_queue[a].append(_make_arrival(a, _rng[a]))
+			arrived_total += 1
 
-		spawn_timers[a] -= delta * rate
-		if spawn_timers[a] <= 0.0:
-			var l_cnt := ns_lanes if (a == 0 or a == 1) else ew_lanes
-			var lane_factor := 1.0 / (0.55 + 0.45 * float(l_cnt))
-			spawn_timers[a] = randf_range(1.4, 2.7) * lane_factor
-			if active_vehicles.size() < MAX_VEHICLES:
-				_try_spawn_on_approach(a)
-
-	_rebuild_spatial_grid()
-
-	var i := active_vehicles.size() - 1
-	while i >= 0:
-		var v := active_vehicles[i]
-		if not is_instance_valid(v):
-			active_vehicles.remove_at(i)
-			i -= 1
-			continue
-		var nearby := _get_nearby_vehicles(v.position)
-		v.step_vehicle(delta, traffic_ctrl, nearby, _in_box_vehicles)
-		if v.finished:
-			var avg_kmh := 0.0 if v.travel_time < 0.1 else clampf((v.total_length / v.travel_time) * 3.6, 0.0, 120.0)
-			vehicle_passed.emit({
-				"wait": v.wait_time,
-				"approach": v.approach_idx,
-				"turn": v.turn_type,
-				"stopped": v.had_stop,
-				"speed_kmh": avg_kmh,
-				"level": v.level_tag
-			})
-			remove_child(v)
-			v.queue_free()
-			active_vehicles.remove_at(i)
-		i -= 1
-
-func _try_spawn_on_approach(approach_idx: int) -> void:
-	var is_ns := (approach_idx == 0 or approach_idx == 1)
-	var l_cnt := ns_lanes if is_ns else ew_lanes
-	var open_lanes: Array[int] = []
-	for l in range(l_cnt):
-		if l < lane_enabled.size() and lane_enabled[l]:
-			open_lanes.append(l)
-	if open_lanes.is_empty():
-		return
-
-	var r := randf()
-	var turn_type := TrafficController.TurnType.STRAIGHT
-	if r < left_turn_ratio:
-		turn_type = TrafficController.TurnType.LEFT
-	elif r < left_turn_ratio + right_turn_ratio:
-		turn_type = TrafficController.TurnType.RIGHT
-
-	var chosen_lane := _pick_lane_for_turn(open_lanes, l_cnt, turn_type)
-	if is_tri_level:
-		var lay := RoadBuilder.get_tri_level_layout(ns_lanes, ew_lanes)
-		var my_u: int = lay["ns_u"] if is_ns else lay["ew_u"]
-		var cross_s: int = lay["ew_s"] if is_ns else lay["ns_s"]
-		var open_exp: Array[int] = []
-		var open_surf: Array[int] = []
-		for ol in open_lanes:
-			if ol < my_u:
-				open_exp.append(ol)
-			else:
-				open_surf.append(ol)
-		if turn_type != TrafficController.TurnType.STRAIGHT:
-			if open_surf.is_empty() or cross_s == 0:
-				turn_type = TrafficController.TurnType.STRAIGHT
-				if not open_exp.is_empty():
-					chosen_lane = open_exp[randi() % open_exp.size()]
-				else:
-					chosen_lane = open_lanes[randi() % open_lanes.size()]
-			else:
-				chosen_lane = open_surf[0] if turn_type == TrafficController.TurnType.LEFT else open_surf[open_surf.size() - 1]
-		else:
-			if not open_exp.is_empty() and (open_surf.is_empty() or randf() < 0.82):
-				chosen_lane = open_exp[randi() % open_exp.size()]
-			elif not open_surf.is_empty():
-				chosen_lane = open_surf[randi() % open_surf.size()]
-	elif is_underpass or is_overpass:
-		var lay := RoadBuilder.get_underpass_layout(ns_lanes, ew_lanes)
-		var u_lanes: int = lay["u_lanes"]
-		var s_lanes: int = lay["s_lanes"]
-		if is_ns:
-			var open_under: Array[int] = []
-			var open_surf: Array[int] = []
-			for ol in open_lanes:
-				if ol < u_lanes:
-					open_under.append(ol)
-				else:
-					open_surf.append(ol)
-			if turn_type != TrafficController.TurnType.STRAIGHT:
-				if open_surf.is_empty():
-					turn_type = TrafficController.TurnType.STRAIGHT
-					chosen_lane = open_under[randi() % open_under.size()]
-				else:
-					chosen_lane = open_surf[0] if turn_type == TrafficController.TurnType.LEFT else open_surf[open_surf.size() - 1]
-			else:
-				if not open_under.is_empty() and (open_surf.is_empty() or randf() < 0.82):
-					chosen_lane = open_under[randi() % open_under.size()]
-				elif not open_surf.is_empty():
-					chosen_lane = open_surf[randi() % open_surf.size()]
-		else:
-			if s_lanes == 0:
-				turn_type = TrafficController.TurnType.STRAIGHT
-				chosen_lane = open_lanes[randi() % open_lanes.size()]
-
-	var path_data := _build_path(approach_idx, chosen_lane, turn_type)
-	var pts: PackedVector3Array = path_data["points"]
-	var spawn_pos: Vector3 = pts[0]
-
-	for other in active_vehicles:
-		if is_instance_valid(other) and other.position.distance_squared_to(spawn_pos) < 86.0:
-			return
-
-	var kind_roll := randf()
+func _make_arrival(a: int, rng: RandomNumberGenerator) -> SimVehicle:
+	var v := SimVehicle.new()
+	var r_turn := rng.randf()
+	var r_kind := rng.randf()
+	var r_paint := rng.randi()
+	v.approach_idx = a
+	v.lane_idx = -1
+	v.turn_type = TrafficController.TurnType.STRAIGHT
+	if r_turn < left_turn_ratio:
+		v.turn_type = TrafficController.TurnType.LEFT
+	elif r_turn > 1.0 - right_turn_ratio:
+		v.turn_type = TrafficController.TurnType.RIGHT
 	var kind := SimVehicle.VehicleKind.SEDAN
-	var col: Color = _palette[randi() % _palette.size()]
-	if kind_roll < 0.14:
+	var paint := PALETTE[r_paint % PALETTE.size()]
+	if r_kind < 0.12:
 		kind = SimVehicle.VehicleKind.TAXI
-		col = Color(0.96, 0.74, 0.08)
-	elif kind_roll < 0.28:
+		paint = Color(0.96, 0.74, 0.08)
+	elif r_kind < 0.20:
 		kind = SimVehicle.VehicleKind.TRUCK
-		col = _palette[randi() % 4]
-	elif kind_roll < 0.55:
+	elif r_kind < 0.48:
 		kind = SimVehicle.VehicleKind.SUV
+	v.setup_driver(rng, kind, paint)
+	v.arrival_time = sim_time
+	return v
 
-	var veh := SimVehicle.new()
-	add_child(veh)
-	veh.setup(
-		approach_idx,
-		chosen_lane,
-		turn_type,
-		pts,
-		path_data["stop_progress"],
-		path_data["exit_progress"],
-		kind,
-		col,
-		is_roundabout,
-		path_data["ring_radius"],
-		bool(path_data.get("is_underpass", false))
-	)
-	active_vehicles.append(veh)
+func _open_lanes(a: int) -> Array[int]:
+	var out: Array[int] = []
+	for l in range(_net.lanes_for(a)):
+		if lane_enabled[l]:
+			out.append(l)
+	return out
 
-func _pick_lane_for_turn(open_lanes: Array[int], total_lanes: int, turn_type: int) -> int:
-	if open_lanes.size() == 1:
-		return open_lanes[0]
-	if turn_type == TrafficController.TurnType.LEFT:
-		# Innermost 1~2 open lanes on wide roads
-		var left_band := mini(open_lanes.size(), 2 if total_lanes >= 5 else 1)
-		return open_lanes[randi() % left_band]
-	elif turn_type == TrafficController.TurnType.RIGHT:
-		# Outermost 1~2 open lanes on wide roads
-		var right_band := mini(open_lanes.size(), 2 if total_lanes >= 5 else 1)
-		return open_lanes[open_lanes.size() - 1 - (randi() % right_band)]
-	else:
-		# Straight: distribute across middle/all open lanes cleanly
-		if open_lanes.size() >= 3:
-			var mid_idx := 1 + (randi() % (open_lanes.size() - 1))
-			return open_lanes[mid_idx]
-		return open_lanes[randi() % open_lanes.size()]
+func prepare_lane_plan(protected_left: bool) -> void:
+	if not _lane_plan.is_empty() and _plan_protected == protected_left:
+		return
+	_plan_protected = protected_left
+	_lane_plan.clear()
+	_wait_points.clear()
+	for a in range(4):
+		var bypass: Array[int] = []
+		var surface: Array[int] = []
+		for l in _open_lanes(a):
+			if l < _net.express_lanes(a):
+				bypass.append(l)
+			else:
+				surface.append(l)
+		var n := surface.size()
+		# Double turn lanes on wide roads, if the road they lead into has room for both
+		var into := _net.lanes_for(2 if a < 2 else 0) - _net.express_lanes(2 if a < 2 else 0)
+		var left_cnt := 2 if n >= 5 and into >= 2 else 1
+		var right_cnt := 2 if n >= 7 and into >= 2 else 1
+		# Inner lane(s) are left-only on wide roads, or on two lanes when lefts have their own phase
+		_left_lane[a] = int(n >= 3 or (n == 2 and protected_left))
+		var straight := bypass
+		if bypass.is_empty():
+			straight = surface
+			if _left_lane[a] != 0:
+				straight = surface.slice(left_cnt, n - 1 if right_cnt == 2 else n)
+		_lane_plan.append(straight)
+		_lane_plan.append(surface.slice(0, left_cnt))
+		_lane_plan.append(surface.slice(maxi(0, n - right_cnt)))
+	_warmup.clear()
+	_warm_i = 0
+	_warm_j = 0
+	for a in range(4):
+		for turn in range(3):
+			if turn != TrafficController.TurnType.STRAIGHT and not _net.can_turn(a):
+				continue
+			for l in lanes_for_turn(a, turn):
+				var r := _net.route(a, l, turn)
+				if not r.free_flow:
+					_warmup.append(r)
 
-func _build_path(approach_idx: int, lane_idx: int, turn_type: int) -> Dictionary:
-	if is_tri_level:
-		return _build_tri_level_path(approach_idx, lane_idx, turn_type)
-	if is_underpass or is_overpass:
-		return _build_underpass_path(approach_idx, lane_idx, turn_type)
-	if is_roundabout:
-		return _build_roundabout_path(approach_idx, lane_idx, turn_type)
-	return _build_signalized_path(approach_idx, lane_idx, turn_type)
-
-func _build_tri_level_path(approach_idx: int, lane_idx: int, turn_type: int) -> Dictionary:
-	var forwards := [Vector3(0, 0, 1), Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(1, 0, 0)]
-	var rights := [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 0, 1)]
-
-	var f: Vector3 = forwards[approach_idx]
-	var r: Vector3 = rights[approach_idx]
-	var is_ns := (approach_idx == 0 or approach_idx == 1)
-
-	var lay := RoadBuilder.get_tri_level_layout(ns_lanes, ew_lanes)
-	var ns_u: int = lay["ns_u"]
-	var ns_s: int = lay["ns_s"]
-	var ew_u: int = lay["ew_u"]
-	var ew_s: int = lay["ew_s"]
-	var total_ns_half: float = lay["total_ns_half"]
-	var total_ew_half: float = lay["total_ew_half"]
-	var my_u := ns_u if is_ns else ew_u
-
-	# Subcase A: Grade-Separated Express Lane (N-S Overpass +6.0m OR E-W Underpass -5.4m)
-	if lane_idx < my_u:
-		var d_u := RoadBuilder.get_tri_level_lane_offset(lane_idx, is_ns, lay)
-		var z_bot: float = lay["ns_z_bot"] if is_ns else lay["ew_x_bot"]
-		var z_top: float = lay["ns_z_top"] if is_ns else lay["ew_x_top"]
-		var elev_y: float = float(lay["height"]) if is_ns else float(lay["depth"])
-		var span_half: float = total_ew_half if is_ns else float(lay["ew_portal_x"])
-
-		var pts := PackedVector3Array()
-		pts.append(-f * SPAWN_DIST + r * d_u)
-		var ramp_steps := 18
-		for i in range(ramp_steps + 1):
-			var dist_a := lerpf(z_top, z_bot, float(i) / float(ramp_steps))
-			var y := RoadBuilder.get_underpass_y(dist_a, z_bot, z_top, elev_y)
-			var p := -f * dist_a + r * d_u
-			p.y = y
-			pts.append(p)
-		for i in range(ramp_steps + 1):
-			var dist_a := lerpf(z_bot, z_top, float(i) / float(ramp_steps))
-			var y := RoadBuilder.get_underpass_y(dist_a, z_bot, z_top, elev_y)
-			var p := f * dist_a + r * d_u
-			p.y = y
-			pts.append(p)
-		pts.append(f * SPAWN_DIST + r * d_u)
-
-		return {
-			"points": pts,
-			"stop_progress": SPAWN_DIST - span_half,
-			"exit_progress": SPAWN_DIST + span_half,
-			"ring_radius": 0.0,
-			"is_underpass": true
-		}
-
-	# Subcase B: Ground-Level Surface Frontage Road (y = 0.0)
-	var entry_stop: float = (total_ew_half + 3.2) if is_ns else (total_ns_half + 3.2)
-	var cross_stop: float = (total_ns_half + 3.2) if is_ns else (total_ew_half + 3.2)
-	var d_entry: float = RoadBuilder.get_tri_level_lane_offset(lane_idx, is_ns, lay)
-	var cross_u: int = ew_u if is_ns else ns_u
-	var cross_s: int = ew_s if is_ns else ns_s
-
-	var d_exit: float = d_entry
-	if turn_type != TrafficController.TurnType.STRAIGHT and cross_s > 0:
-		var ex_s := 0 if turn_type == TrafficController.TurnType.LEFT else maxi(0, cross_s - 1)
-		d_exit = RoadBuilder.get_tri_level_lane_offset(cross_u + ex_s, not is_ns, lay)
-
-	var pts_s := PackedVector3Array()
-	var spawn_pt := -f * SPAWN_DIST + r * d_entry
-	var stop_pt := -f * entry_stop + r * d_entry
-	var stop_prog := spawn_pt.distance_to(stop_pt)
-	var exit_prog := stop_prog + entry_stop * 2.0
-
-	if turn_type == TrafficController.TurnType.STRAIGHT or cross_s == 0:
-		var exit_box_pt := f * entry_stop + r * d_entry
-		var end_pt := f * SPAWN_DIST + r * d_entry
-		pts_s.append(spawn_pt)
-		pts_s.append(stop_pt)
-		pts_s.append(exit_box_pt)
-		pts_s.append(end_pt)
-		exit_prog = stop_prog + stop_pt.distance_to(exit_box_pt)
-	else:
-		var ctrl: Vector3
-		var exit_corner: Vector3
-		var end_pt: Vector3
-		if turn_type == TrafficController.TurnType.RIGHT:
-			ctrl = -f * d_exit + r * d_entry
-			exit_corner = -f * d_exit + r * cross_stop
-			end_pt = -f * d_exit + r * SPAWN_DIST
-		else: # LEFT
-			ctrl = f * d_exit + r * d_entry
-			exit_corner = f * d_exit - r * cross_stop
-			end_pt = f * d_exit - r * SPAWN_DIST
-
-		pts_s.append(spawn_pt)
-		pts_s.append(stop_pt)
-
-		var arc_len := 0.0
-		var prev := stop_pt
-		var steps := 24
-		for s in range(1, steps + 1):
-			var t := float(s) / float(steps)
-			var omt := 1.0 - t
-			var p := (omt * omt) * stop_pt + (2.0 * omt * t) * ctrl + (t * t) * exit_corner
-			arc_len += prev.distance_to(p)
-			pts_s.append(p)
-			prev = p
-
-		pts_s.append(end_pt)
-		exit_prog = stop_prog + arc_len
-
-	return {
-		"points": pts_s,
-		"stop_progress": stop_prog,
-		"exit_progress": exit_prog,
-		"ring_radius": 0.0,
-		"is_underpass": (ns_s == 0 or ew_s == 0)
-	}
-
-func _build_underpass_path(approach_idx: int, lane_idx: int, turn_type: int) -> Dictionary:
-	var forwards := [Vector3(0, 0, 1), Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(1, 0, 0)]
-	var rights := [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 0, 1)]
-
-	var f: Vector3 = forwards[approach_idx]
-	var r: Vector3 = rights[approach_idx]
-	var is_ns := (approach_idx == 0 or approach_idx == 1)
-
-	var lay := RoadBuilder.get_underpass_layout(ns_lanes, ew_lanes)
-	var u_lanes: int = lay["u_lanes"]
-	var s_lanes: int = lay["s_lanes"]
-	var total_ns_half: float = lay["total_ns_half"]
-	var ew_half: float = lay["ew_half"]
-	var portal_z: float = lay["portal_z"]
-	var z_bot: float = lay["z_bot"]
-	var z_top: float = lay["z_top"]
-	var elev_y: float = 6.0 if is_overpass else float(lay["depth"])
-
-	# Subcase A: N-S Grade-Separated Express Lane (Underpass -5.4m OR Overpass +6.0m)
-	if is_ns and lane_idx < u_lanes:
-		var d_u := RoadBuilder.get_underpass_lane_offset(lane_idx, lay)
-		var pts := PackedVector3Array()
-		var p_spawn := -f * SPAWN_DIST + r * d_u
-		pts.append(p_spawn)
-
-		# Entry ramp (-z_top .. -z_bot)
-		var ramp_steps := 18
-		for i in range(ramp_steps + 1):
-			var dist_z := lerpf(z_top, z_bot, float(i) / float(ramp_steps))
-			var y := RoadBuilder.get_underpass_y(dist_z, z_bot, z_top, elev_y)
-			var p := -f * dist_z + r * d_u
-			p.y = y
-			pts.append(p)
-
-		# Exit ramp (+z_bot .. +z_top)
-		for i in range(ramp_steps + 1):
-			var dist_z := lerpf(z_bot, z_top, float(i) / float(ramp_steps))
-			var y := RoadBuilder.get_underpass_y(dist_z, z_bot, z_top, elev_y)
-			var p := f * dist_z + r * d_u
-			p.y = y
-			pts.append(p)
-
-		pts.append(f * SPAWN_DIST + r * d_u)
-		var half_len := SPAWN_DIST
-		return {
-			"points": pts,
-			"stop_progress": half_len - portal_z,
-			"exit_progress": half_len + portal_z,
-			"ring_radius": 0.0,
-			"is_underpass": true
-		}
-
-	# Subcase B: Surface Frontage N-S OR E-W Overpass Deck (y = 0.0)
-	var entry_stop: float = (ew_half + 3.2) if is_ns else (total_ns_half + 3.2)
-	var cross_stop: float = (total_ns_half + 3.2) if is_ns else (ew_half + 3.2)
-	var d_entry: float = RoadBuilder.get_underpass_lane_offset(lane_idx, lay) if is_ns else ((float(lane_idx) + 0.5) * LANE_WIDTH)
-
-	var d_exit: float = d_entry
-	if turn_type != TrafficController.TurnType.STRAIGHT:
-		if is_ns:
-			var ex_ew := clampi(lane_idx - u_lanes, 0, ew_lanes - 1)
-			if turn_type == TrafficController.TurnType.LEFT:
-				ex_ew = clampi(ex_ew, 0, mini(1, ew_lanes - 1))
-			elif turn_type == TrafficController.TurnType.RIGHT:
-				ex_ew = ew_lanes - 1
-			d_exit = (float(ex_ew) + 0.5) * LANE_WIDTH
+# Conflict tables are built on demand; doing it ahead of the first vehicles, a little per
+# step, avoids a visible hitch on wide junctions. Has no influence on results.
+func _warm_conflict_tables() -> void:
+	var started := Time.get_ticks_usec()
+	while _warm_i < _warmup.size() and Time.get_ticks_usec() - started < 1500:
+		if _warm_j < _warm_i:
+			var a := _warmup[_warm_i]
+			var b := _warmup[_warm_j]
+			if a.approach != b.approach or a.lane != b.lane:
+				a.zones_with(b)
+			_warm_j += 1
 		else:
-			# E-W turning onto N-S MUST exit onto surface frontage lanes (outside retaining wall!)
-			var ex_s := 0 if turn_type == TrafficController.TurnType.LEFT else maxi(0, s_lanes - 1)
-			d_exit = RoadBuilder.get_underpass_lane_offset(u_lanes + ex_s, lay)
+			_warm_i += 1
+			_warm_j = 0
 
-	var pts_s := PackedVector3Array()
-	var spawn_pt := -f * SPAWN_DIST + r * d_entry
-	var stop_pt := -f * entry_stop + r * d_entry
-	var stop_prog := spawn_pt.distance_to(stop_pt)
-	var exit_prog := stop_prog + entry_stop * 2.0
+# Where a left-turner without its own phase waits inside the junction for a gap: just
+# short of the first conflict with oncoming traffic. Equals stop_progress when the
+# junction is too small to wait in.
+func _wait_point(r: SimRoute) -> float:
+	if _wait_points.has(r.id):
+		return _wait_points[r.id]
+	var opp := RouteNetwork.OPPOSITE[r.approach]
+	var nearest := INF
+	for turn in range(3):
+		for l in lanes_for_turn(opp, turn):
+			for z in r.zones_with(_net.route(opp, l, turn)):
+				nearest = minf(nearest, (z as SimRoute.Zone).a0)
+	var wp := r.stop_progress
+	if nearest < INF and nearest - 0.6 > r.stop_progress + 3.0:
+		wp = nearest - 0.6
+	_wait_points[r.id] = wp
+	return wp
 
-	if turn_type == TrafficController.TurnType.STRAIGHT or (not is_ns and s_lanes == 0):
-		var exit_box_pt := f * entry_stop + r * d_entry
-		var end_pt := f * SPAWN_DIST + r * d_entry
-		pts_s.append(spawn_pt)
-		pts_s.append(stop_pt)
-		pts_s.append(exit_box_pt)
-		pts_s.append(end_pt)
-		exit_prog = stop_prog + stop_pt.distance_to(exit_box_pt)
+func lanes_for_turn(a: int, turn: int) -> Array[int]:
+	return _lane_plan[a * 3 + turn]
+
+func has_left_lane(a: int) -> bool:
+	return _left_lane[a] != 0
+
+func _insert_arrivals() -> void:
+	for a in range(4):
+		var queue: Array = _entry_queue[a]
+		if queue.is_empty():
+			continue
+		var i := 0
+		var tried := 0
+		while i < queue.size() and tried < 6 and active_vehicles.size() < MAX_VEHICLES:
+			if _try_enter(queue[i]):
+				queue.remove_at(i)
+			else:
+				i += 1
+				tried += 1
+		entry_queue_by_dir[a] = queue.size()
+
+func _try_enter(v: SimVehicle) -> bool:
+	var a := v.approach_idx
+	var turn := v.turn_type
+	if turn != TrafficController.TurnType.STRAIGHT and not _net.can_turn(a):
+		turn = TrafficController.TurnType.STRAIGHT
+	var lanes := lanes_for_turn(a, turn)
+	if lanes.is_empty(): # e.g. every surface lane closed
+		turn = TrafficController.TurnType.STRAIGHT
+		lanes = lanes_for_turn(a, turn)
+	# Drivers pick the allowed lane with the shortest line
+	var best := -1
+	var best_cnt := 9999
+	for l in lanes:
+		var lane: Array = _lanes_in[a * 10 + l]
+		var cnt := lane.size()
+		if cnt < best_cnt and (cnt == 0 or (lane[cnt - 1] as SimVehicle).rear() > v.half_len + JAM_GAP + 1.0):
+			best = l
+			best_cnt = cnt
+	if best < 0:
+		return false
+	v.turn_type = turn
+	v.lane_idx = best
+	v.route = _net.route(a, best, turn)
+	v.progress = 0.0
+	v.prev_progress = 0.0
+	v.speed = v.v_des
+	if best_cnt > 0:
+		var lead: SimVehicle = _lanes_in[a * 10 + best][best_cnt - 1]
+		var gap := lead.rear() - v.half_len - JAM_GAP
+		# Enter no faster than allows a comfortable stop behind the vehicle ahead
+		v.speed = minf(v.v_des, sqrt(maxf(0.0, lead.speed * lead.speed + 2.0 * v.comfort_decel * maxf(0.0, gap - v.time_headway * lead.speed * 0.5))))
+	_lanes_in[a * 10 + best].append(v)
+	active_vehicles.append(v)
+	if v.is_emergency:
+		_ambulances.append(v)
+	return true
+
+# ------------------------------------------------------------------------------
+# Right of way
+# ------------------------------------------------------------------------------
+
+# Would v collide with (or cut up) f, who already has right of way, if v went now?
+# With after_only v never goes first, and only trusts f to be out of the way in time if f is
+# actually moving.
+func _clear_of(v: SimVehicle, f: SimVehicle, z: SimRoute.Zone, start_lag: float, after_only: bool = false) -> bool:
+	var fr := f.route
+	if f.progress - f.half_len > z.b1 or v.progress - v.half_len > z.a1:
+		return true
+	if after_only and f.speed < 3.0 and z.type == SimRoute.ZoneType.CROSS:
+		return false
+	var v_front := v.progress + v.half_len
+	var f_front := f.progress + f.half_len
+	var v_in := start_lag + v.route.eta(v_front, z.a0, v.speed, v.v_des, v.max_accel)
+	if z.type == SimRoute.ZoneType.SHARE:
+		if v_front > z.a0 and v.progress - z.a_ref > f.progress - z.b_ref:
+			return true # already in the lane ahead of f: following is f's job
+		var f_in := fr.eta(f_front, z.b0, f.speed, f.v_des, f.max_accel)
+		if v.progress - z.a_ref < f.progress - z.b_ref - f.half_len - v.half_len and v_in > f_in + MERGE_BEHIND:
+			return true
+		var v_merge := v.route.limit_at(z.a0)
+		var closing := maxf(0.0, minf(f.v_des, fr.limit_at(z.b0)) - minf(v_merge, v.v_des)) / 2.5
+		return f_in - v_in > MERGE_AHEAD + closing
+	var f_out := fr.eta(f.progress - f.half_len, z.b1, f.speed, f.v_des, f.max_accel)
+	if f_out + MARGIN_BEHIND < v_in:
+		return true
+	if after_only or f_front > z.b0:
+		return false
+	var v_out := start_lag + v.route.eta(v.progress - v.half_len, z.a1, v.speed, v.v_des, v.max_accel)
+	return v_out + MARGIN_AHEAD < fr.eta(f_front, z.b0, f.speed, f.v_des, f.max_accel)
+
+func _box_add(v: SimVehicle) -> void:
+	_box.append(v)
+	if _box_by_route.has(v.route):
+		_box_by_route[v.route].append(v)
 	else:
-		var ctrl: Vector3
-		var exit_corner: Vector3
-		var end_pt: Vector3
-		if turn_type == TrafficController.TurnType.RIGHT:
-			ctrl = -f * d_exit + r * d_entry
-			exit_corner = -f * d_exit + r * cross_stop
-			end_pt = -f * d_exit + r * SPAWN_DIST
-		else: # LEFT
-			ctrl = f * d_exit + r * d_entry
-			exit_corner = f * d_exit - r * cross_stop
-			end_pt = f * d_exit - r * SPAWN_DIST
+		_box_by_route[v.route] = [v]
+		_conflicts.clear()
 
-		pts_s.append(spawn_pt)
-		pts_s.append(stop_pt)
+func _box_remove(v: SimVehicle) -> void:
+	_box.erase(v)
+	var same: Array = _box_by_route[v.route]
+	same.erase(v)
+	if same.is_empty():
+		_box_by_route.erase(v.route)
+		_conflicts.clear()
 
-		var arc_len := 0.0
-		var prev := stop_pt
-		var steps := 24
-		for s in range(1, steps + 1):
-			var t := float(s) / float(steps)
-			var omt := 1.0 - t
-			var p := (omt * omt) * stop_pt + (2.0 * omt * t) * ctrl + (t * t) * exit_corner
-			arc_len += prev.distance_to(p)
-			pts_s.append(p)
-			prev = p
+# Everyone in the junction whose path meets route r, grouped by route. Most route pairs never
+# meet, so this is far shorter than the list of all vehicles.
+func _conflicts_of(r: SimRoute) -> Array:
+	var known: Variant = _conflicts.get(r)
+	if known != null:
+		return known
+	var out: Array = []
+	for o: SimRoute in _box_by_route:
+		if o.approach == r.approach and o.lane == r.lane:
+			continue
+		var zones := r.zones_with(o)
+		if not zones.is_empty():
+			out.append([zones, _box_by_route[o]])
+	_conflicts[r] = out
+	return out
 
-		pts_s.append(end_pt)
-		exit_prog = stop_prog + arc_len
+# Vehicles already in the junction. `limit` restricts the check to conflicts that start
+# before that progress (used to advance to the waiting point only).
+func _box_is_clear(v: SimVehicle, limit: float, after_only: bool = false) -> bool:
+	var r := v.route
+	var lag := v.reaction_delay if v.speed < 0.5 else 0.0
+	for f: SimVehicle in _lanes_in[r.approach * 10 + r.lane]:
+		if f == v:
+			break
+		# Same queue: do not follow someone who is standing just past the line
+		if f.clearance != SimVehicle.Clearance.NONE and f.rear() < r.diverge_from(f.route):
+			if f.speed < 1.0 and f.rear() - r.stop_progress < v.vehicle_length + JAM_GAP:
+				return false
+			if f.clearance == SimVehicle.Clearance.WAITING_INSIDE and limit == INF:
+				return false
+	for group in _conflicts_of(r):
+		var zones: Array = group[0]
+		for f: SimVehicle in group[1]:
+			if f.clearance == SimVehicle.Clearance.WAITING_INSIDE:
+				if RouteNetwork.OPPOSITE[f.route.approach] == r.approach or f.route.approach == r.approach:
+					continue # it yields to us
+				return false
+			if f.hold_time > 1.0 and v.clearance == SimVehicle.Clearance.NONE:
+				return false # blocked ahead: keep the junction free instead of filling it up
+			for z: SimRoute.Zone in zones:
+				if z.a0 < limit and not _clear_of(v, f, z, lag, after_only):
+					return false
+	return true
 
-	# If s_lanes == 0 (1-lane pure grade-separated overpass), E-W also flows non-stop without signals
-	return {
-		"points": pts_s,
-		"stop_progress": stop_prog,
-		"exit_progress": exit_prog,
-		"ring_radius": 0.0,
-		"is_underpass": (s_lanes == 0)
-	}
+# Approaching traffic that v must give way to. `rule` selects who has priority.
+enum Yield { NOBODY, ONCOMING, GREEN_TRAFFIC, FIRST_COME }
 
-func _build_signalized_path(approach_idx: int, lane_idx: int, turn_type: int) -> Dictionary:
-	var forwards := [Vector3(0, 0, 1), Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(1, 0, 0)]
-	var rights := [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 0, 1)]
+func _approaches_are_clear(v: SimVehicle, rule: int) -> bool:
+	var r := v.route
+	if rule == Yield.NOBODY and _ambulances.is_empty():
+		return true
+	var lag := v.reaction_delay if v.speed < 0.5 else 0.0
+	for a in range(4):
+		if a == r.approach:
+			continue
+		var oncoming := (a == RouteNetwork.OPPOSITE[r.approach])
+		for l in range(_net.express_lanes(a), _net.lanes_for(a)):
+			var checked := 0
+			for f: SimVehicle in _lanes_in[a * 10 + l]:
+				if f.clearance != SimVehicle.Clearance.NONE:
+					continue
+				checked += 1
+				if checked > 4:
+					break
+				var must_yield := f.is_emergency and not v.is_emergency and _signals_off
+				match rule:
+					Yield.ONCOMING:
+						must_yield = oncoming and f.turn_type != TrafficController.TurnType.LEFT \
+							and _signal[a * 3 + f.turn_type] == TrafficController.Aspect.GREEN
+					Yield.GREEN_TRAFFIC:
+						must_yield = _signal[a * 3 + f.turn_type] == TrafficController.Aspect.GREEN
+					Yield.FIRST_COME:
+						must_yield = must_yield or (checked == 1 and f.hold_time > v.hold_time)
+				if not must_yield:
+					continue
+				for z in r.zones_with(f.route):
+					if rule == Yield.FIRST_COME and not f.is_emergency:
+						return false
+					if not _clear_of(v, f, z, lag):
+						return false
+	return true
 
-	var f: Vector3 = forwards[approach_idx]
-	var r: Vector3 = rights[approach_idx]
-	var is_ns := (approach_idx == 0 or approach_idx == 1)
+func _grant(v: SimVehicle) -> void:
+	if v.clearance == SimVehicle.Clearance.NONE:
+		_box_add(v)
+	v.clearance = SimVehicle.Clearance.GRANTED
+	v.hold_time = 0.0
+	v.seq = _next_seq
+	_next_seq += 1
 
-	var ns_half: float = ns_lanes * LANE_WIDTH
-	var ew_half: float = ew_lanes * LANE_WIDTH
-	var entry_stop: float = (ew_half + 3.2) if is_ns else (ns_half + 3.2)
-	var cross_stop: float = (ns_half + 3.2) if is_ns else (ew_half + 3.2)
-	var cross_lanes: int = ew_lanes if is_ns else ns_lanes
+func _revoke(v: SimVehicle) -> void:
+	v.clearance = SimVehicle.Clearance.NONE
+	_box_remove(v)
 
-	var d_entry: float = (lane_idx + 0.5) * LANE_WIDTH
-	var exit_lane := clampi(lane_idx, 0, cross_lanes - 1)
-	if turn_type == TrafficController.TurnType.LEFT:
-		exit_lane = clampi(lane_idx, 0, mini(1, cross_lanes - 1))
-	elif turn_type == TrafficController.TurnType.RIGHT:
-		exit_lane = cross_lanes - 1
-	var d_exit: float = (exit_lane + 0.5) * LANE_WIDTH
+# Decide at the line. Returns the progress the front bumper must not pass (INF = go).
+func _negotiate(v: SimVehicle, dt: float) -> float:
+	var r := v.route
+	var v_front := v.progress + v.half_len
+	var stop_dist := v.speed * v.speed / (2.0 * COMMIT_DECEL) + v.speed * 0.15 + 1.0
 
-	var pts := PackedVector3Array()
-	var spawn_pt := -f * SPAWN_DIST + r * d_entry
-	var stop_pt := -f * entry_stop + r * d_entry
-	var stop_prog := spawn_pt.distance_to(stop_pt)
-	var exit_prog := stop_prog + entry_stop * 2.0
+	if v.clearance == SimVehicle.Clearance.WAITING_INSIDE:
+		var wp := _wait_point(r)
+		var green := _signal[r.approach * 3 + v.turn_type] == TrafficController.Aspect.GREEN
+		if not green and r.stop_progress - v_front > stop_dist - 1.0:
+			_revoke(v)
+			return r.stop_progress
+		if wp - v_front <= stop_dist:
+			var rule := Yield.ONCOMING if green else Yield.NOBODY
+			if _box_is_clear(v, INF) and _approaches_are_clear(v, rule):
+				_grant(v)
+				return INF
+		return wp
 
-	if turn_type == TrafficController.TurnType.STRAIGHT:
-		var exit_box_pt := f * entry_stop + r * d_entry
-		var end_pt := f * SPAWN_DIST + r * d_entry
-		pts.append(spawn_pt)
-		pts.append(stop_pt)
-		pts.append(exit_box_pt)
-		pts.append(end_pt)
-		exit_prog = stop_prog + stop_pt.distance_to(exit_box_pt)
+	var dist := r.stop_progress - v_front
+	var aspect: int = _signal[r.approach * 3 + v.turn_type]
+	if dist > stop_dist:
+		if _signals_off or aspect == TrafficController.Aspect.GREEN:
+			return INF
+		return r.stop_progress
+	if dist < 3.0:
+		v.hold_time += dt
+		if v.speed < 0.3:
+			v.stopped_at_line = true
+
+	var rule := Yield.NOBODY
+	if _signals_off:
+		pass
+	elif aspect == TrafficController.Aspect.GREEN:
+		if v.turn_type == TrafficController.TurnType.LEFT and _left_yields[r.approach] != 0:
+			rule = Yield.ONCOMING
+	elif aspect == TrafficController.Aspect.FLASHING_YELLOW:
+		rule = Yield.FIRST_COME
+	elif aspect == TrafficController.Aspect.RED and _rtor and v.stopped_at_line and v.turn_type == TrafficController.TurnType.RIGHT:
+		rule = Yield.GREEN_TRAFFIC
 	else:
-		var ctrl: Vector3
-		var exit_corner: Vector3
-		var end_pt: Vector3
-		if turn_type == TrafficController.TurnType.RIGHT:
-			ctrl = -f * d_exit + r * d_entry
-			exit_corner = -f * d_exit + r * cross_stop
-			end_pt = -f * d_exit + r * SPAWN_DIST
-		else: # LEFT
-			ctrl = f * d_exit + r * d_entry
-			exit_corner = f * d_exit - r * cross_stop
-			end_pt = f * d_exit - r * SPAWN_DIST
+		return r.stop_progress
 
-		pts.append(spawn_pt)
-		pts.append(stop_pt)
+	# Without signals all four approaches mix: going strictly one after the other rules out
+	# three vehicles each waiting for the next
+	if _box_is_clear(v, INF, rule == Yield.FIRST_COME) and _approaches_are_clear(v, rule):
+		_grant(v)
+		return INF
+	if rule == Yield.ONCOMING:
+		var wp := _wait_point(r)
+		if wp > r.stop_progress and _room_inside(v) and _box_is_clear(v, wp):
+			v.clearance = SimVehicle.Clearance.WAITING_INSIDE
+			_box_add(v)
+			return wp
+	return r.stop_progress
 
-		var arc_len := 0.0
-		var prev := stop_pt
-		var steps := 24
-		for s in range(1, steps + 1):
-			var t := float(s) / float(steps)
-			var omt := 1.0 - t
-			var p := (omt * omt) * stop_pt + (2.0 * omt * t) * ctrl + (t * t) * exit_corner
-			arc_len += prev.distance_to(p)
-			pts.append(p)
-			prev = p
+# A second left-turner may pull up inside only if it fits completely past the line.
+func _room_inside(v: SimVehicle) -> bool:
+	for f: SimVehicle in _lanes_in[v.route.approach * 10 + v.route.lane]:
+		if f == v:
+			break
+		if f.clearance == SimVehicle.Clearance.WAITING_INSIDE:
+			if f.rear() - JAM_GAP - v.vehicle_length < v.route.stop_progress - 1.0:
+				return false
+	return true
 
-		pts.append(end_pt)
-		exit_prog = stop_prog + arc_len
+# ------------------------------------------------------------------------------
+# Time step
+# ------------------------------------------------------------------------------
+func step_simulation(dt: float, ctrl: TrafficController) -> void:
+	if _net == null:
+		apply_geometry()
+	sim_time += dt
+	_signals_off = ctrl.is_roundabout or ctrl.is_grade_separated_only
+	_rtor = ctrl.right_on_red and ctrl.mode != TrafficController.SignalMode.ALL_RED
+	for a in range(4):
+		_left_yields[a] = int(ctrl.is_unprotected_left(a, TrafficController.TurnType.LEFT))
+		for t in range(3):
+			_signal[a * 3 + t] = ctrl.get_signal_for(a, t)
 
-	return {
-		"points": pts,
-		"stop_progress": stop_prog,
-		"exit_progress": exit_prog,
-		"ring_radius": 0.0
-	}
+	prepare_lane_plan(ctrl.mode == TrafficController.SignalMode.FOUR_PHASE and not _signals_off)
+	if _warm_i < _warmup.size():
+		_warm_conflict_tables()
+	_generate_arrivals(dt)
+	_insert_arrivals()
 
-func _build_roundabout_path(approach_idx: int, lane_idx: int, turn_type: int) -> Dictionary:
-	var forwards := [Vector3(0, 0, 1), Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(1, 0, 0)]
-	var rights := [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 0, 1)]
+	for a in range(4):
+		waiting_by_dir[a] = 0
+	_det_queue.fill(0)
+	_det_lanes.fill(0)
+	_det_passed.fill(0)
+	delay_rate = 0.0
+	stalled_time = 0.0
 
-	var f: Vector3 = forwards[approach_idx]
-	var r: Vector3 = rights[approach_idx]
-	var is_ns := (approach_idx == 0 or approach_idx == 1)
+	for lane_key in range(40):
+		var lane: Array = _lanes_in[lane_key]
+		if not lane.is_empty():
+			_step_lane(lane, dt)
+	for key in _lanes_out:
+		var lane: Array = _lanes_out[key]
+		var lead: SimVehicle = null
+		for v: SimVehicle in lane:
+			var interaction := 0.0
+			if lead != null:
+				interaction = _interaction(v, lead.rear() - lead.route.total_length + v.route.total_length - v.front(), lead.speed)
+			_move(v, v.v_des, interaction, dt)
+			lead = v
 
-	var rinfo := RoadBuilder.get_roundabout_radii(ns_lanes, ew_lanes)
-	var ring_lanes: int = rinfo["ring_lanes"]
-	var island_r: float = rinfo["island_r"]
-	var outer_r: float = rinfo["outer_r"]
-	var yield_r: float = outer_r + 0.95
+	_retire(dt)
+	for a in range(4):
+		delay_rate += float(entry_queue_by_dir[a])
 
-	var d_entry: float = (lane_idx + 0.5) * LANE_WIDTH
-	var spawn_pt := -f * SPAWN_DIST + r * d_entry
-	var entry_rim_d := sqrt(maxf(1.0, outer_r * outer_r - d_entry * d_entry))
-	var entry_yield_d := sqrt(maxf(1.0, yield_r * yield_r - d_entry * d_entry))
-	var yield_pt := -f * entry_yield_d + r * d_entry
-	var entry_rim := -f * entry_rim_d + r * d_entry
+	ctrl.detector_queue = _det_queue
+	ctrl.detector_lanes = _det_lanes
+	ctrl.detector_passed = _det_passed
+	ctrl.left_lane_dedicated[0] = _left_lane[0] | _left_lane[1]
+	ctrl.left_lane_dedicated[1] = _left_lane[2] | _left_lane[3]
 
-	var exit_f: Vector3 = f
-	var exit_r: Vector3 = r
-	var exit_lanes: int = ns_lanes if is_ns else ew_lanes
-	if turn_type == TrafficController.TurnType.RIGHT:
-		exit_f = r
-		exit_r = -f
-		exit_lanes = ew_lanes if is_ns else ns_lanes
-	elif turn_type == TrafficController.TurnType.LEFT:
-		exit_f = -r
-		exit_r = f
-		exit_lanes = ew_lanes if is_ns else ns_lanes
+# IDM interaction term (s*/s)^2 for a gap to something moving at lead_speed.
+static func _interaction(v: SimVehicle, gap: float, lead_speed: float) -> float:
+	var s_star := JAM_GAP + maxf(0.0, v.speed * v.time_headway + v.speed * (v.speed - lead_speed) * v.idm_brake_term)
+	var q := s_star / maxf(0.1, gap)
+	return q * q
 
-	var circ_lane := clampi(lane_idx, 0, ring_lanes - 1)
-	var exit_lane := clampi(lane_idx, 0, exit_lanes - 1)
-	if turn_type == TrafficController.TurnType.RIGHT:
-		circ_lane = ring_lanes - 1
-		exit_lane = exit_lanes - 1
-	elif turn_type == TrafficController.TurnType.LEFT:
-		circ_lane = clampi(lane_idx, 0, mini(1, ring_lanes - 1))
-		exit_lane = clampi(lane_idx, 0, mini(1, exit_lanes - 1))
+func _step_lane(lane: Array, dt: float) -> void:
+	var first: SimVehicle = lane[0]
+	var stage := 0 if first.approach_idx < 2 else 2
+	var main_q := 0
+	var left_q := 0
+	for i in range(lane.size()):
+		var v: SimVehicle = lane[i]
+		var r := v.route
+		var v_front := v.progress + v.half_len
+		var target := minf(v.v_des, r.limit_at(v.progress))
+		var interaction := 0.0
 
-	var r_circ := island_r + (float(circ_lane) + 0.5) * LANE_WIDTH
-	var d_exit := (float(exit_lane) + 0.5) * LANE_WIDTH
-	var exit_rim_d := sqrt(maxf(1.0, outer_r * outer_r - d_exit * d_exit))
-	var exit_yield_d := sqrt(maxf(1.0, yield_r * yield_r - d_exit * d_exit))
-	var exit_rim := exit_f * exit_rim_d + exit_r * d_exit
-	var exit_yield := exit_f * exit_yield_d + exit_r * d_exit
-	var end_pt := exit_f * SPAWN_DIST + exit_r * d_exit
+		# Vehicle ahead in the same lane, until the paths split
+		var j := i - 1
+		while j >= 0:
+			var u: SimVehicle = lane[j]
+			var u_rear := u.progress - u.half_len
+			if u.route == r or u_rear < r.stop_progress or u_rear < r.diverge_from(u.route):
+				interaction = _interaction(v, u_rear - v_front, u.speed)
+				break
+			j -= 1
 
-	var pts := PackedVector3Array()
-	pts.append(spawn_pt)
-	pts.append(yield_pt)
-	var stop_prog := spawn_pt.distance_to(yield_pt)
+		if not r.free_flow:
+			if v.clearance == SimVehicle.Clearance.GRANTED and v_front < r.stop_progress and not _signals_off \
+					and _signal[r.approach * 3 + v.turn_type] == TrafficController.Aspect.YELLOW \
+					and r.stop_progress - v_front > v.speed * v.speed / (2.0 * COMMIT_DECEL) + 0.5:
+				_revoke(v) # the light changed while it can still stop
+			if v.clearance != SimVehicle.Clearance.GRANTED:
+				var hold := _negotiate(v, dt)
+				if v.clearance == SimVehicle.Clearance.GRANTED:
+					# Counts for the main stage, and for the left stage if it could have used that
+					_det_passed[stage] += 1
+					if v.turn_type == TrafficController.TurnType.LEFT:
+						_det_passed[stage + 1] += 1
+				if hold < INF:
+					interaction = maxf(interaction, _interaction(v, hold - v_front + JAM_GAP - STOP_LINE_GAP, 0.0))
+				if v.clearance == SimVehicle.Clearance.NONE:
+					var to_line := r.stop_progress - v_front
+					if to_line < TrafficController.DETECTOR_RANGE and (v.speed < 5.0 or to_line < v.speed * 3.0):
+						# Loop detector: queued or about to arrive
+						if v.turn_type == TrafficController.TurnType.LEFT:
+							left_q += 1
+						else:
+							main_q += 1
+					if not _signals_off and _signal[r.approach * 3 + v.turn_type] == TrafficController.Aspect.FLASHING_YELLOW and to_line < 14.0:
+						target = minf(target, 5.5)
+			if v.clearance != SimVehicle.Clearance.NONE:
+				interaction = maxf(interaction, _junction_interaction(v))
+		elif v_front > r.exit_progress:
+			interaction = maxf(interaction, _exit_interaction(v))
+		_move(v, target, interaction, dt)
 
-	var a_entry := atan2(entry_rim.z, entry_rim.x)
-	var a_exit := atan2(exit_rim.z, exit_rim.x)
-	var raw_ccw := wrapf(a_exit - a_entry, -TAU, 0.0)
-	if raw_ccw > -0.02:
-		raw_ccw -= TAU
-
-	var arc_len := 0.0
-	var prev := yield_pt
-
-	if turn_type == TrafficController.TurnType.RIGHT and absf(raw_ccw) < 0.30:
-		var mid_a := a_entry + raw_ccw * 0.5
-		var ctrl := Vector3(cos(mid_a) * outer_r, 0.0, sin(mid_a) * outer_r)
-		var steps := 14
-		for s in range(1, steps + 1):
-			var t := float(s) / float(steps)
-			var omt := 1.0 - t
-			var p := (omt * omt) * yield_pt + (2.0 * omt * t) * ctrl + (t * t) * exit_yield
-			arc_len += prev.distance_to(p)
-			pts.append(p)
-			prev = p
+	if left_q > 0 and _left_lane[first.approach_idx] != 0:
+		_det_queue[stage + 1] = maxi(_det_queue[stage + 1], left_q)
+		_det_lanes[stage + 1] += 1
 	else:
-		var shift := minf(0.14, absf(raw_ccw) * 0.22)
-		var a_start := a_entry - shift
-		var a_end := a_entry + raw_ccw + shift
-		var p_ring_start := Vector3(cos(a_start) * r_circ, 0.0, sin(a_start) * r_circ)
-		var p_ring_end := Vector3(cos(a_end) * r_circ, 0.0, sin(a_end) * r_circ)
+		main_q += left_q # shared lane: part of the through queue
+	if main_q > 0:
+		_det_queue[stage] = maxi(_det_queue[stage], main_q)
+		_det_lanes[stage] += 1
 
-		# 1. Smooth entry curve: yield_pt -> entry_rim -> p_ring_start
-		for s in range(1, 7):
-			var t := float(s) / 6.0
-			var omt := 1.0 - t
-			var p := (omt * omt) * yield_pt + (2.0 * omt * t) * entry_rim + (t * t) * p_ring_start
-			arc_len += prev.distance_to(p)
-			pts.append(p)
-			prev = p
+# Conflicts for a vehicle that is inside the junction. Right of way was granted so that paths
+# do not meet; this corrects for anyone who turned out slower than predicted.
+func _junction_interaction(v: SimVehicle) -> float:
+	var r := v.route
+	var v_front := v.progress + v.half_len
+	var v_rear := v.progress - v.half_len
+	var worst := _exit_interaction(v) if v.clearance == SimVehicle.Clearance.GRANTED else 0.0
+	for group in _conflicts_of(r):
+		var zones: Array = group[0]
+		for f: SimVehicle in group[1]:
+			var fr := f.route
+			var f_front := f.progress + f.half_len
+			var f_rear := f.progress - f.half_len
+			for z: SimRoute.Zone in zones:
+				if v_rear > z.a1 or f_rear > z.b1:
+					continue
+				var inside := f_front > z.b0
+				if z.type == SimRoute.ZoneType.SHARE:
+					var ahead := (f.progress - z.b_ref) - (v.progress - z.a_ref)
+					if (ahead > 0.0 or (ahead == 0.0 and f.seq < v.seq)) and (inside or f.clearance == SimVehicle.Clearance.GRANTED):
+						# The gap only has to be there once the lanes meet
+						worst = maxf(worst, _interaction(v, maxf(ahead - f.half_len - v.half_len, z.a0 - v_front), f.speed))
+				elif v_front < z.a0:
+					var yields := inside
+					# Earlier right of way counts, unless its holder is stuck further from the spot than we are
+					var stuck := f.speed < 0.3 and z.b0 - f_front > z.a0 - v_front + 2.0
+					if not inside and not stuck and f.clearance == SimVehicle.Clearance.GRANTED and f.seq < v.seq:
+						var v_out := r.eta(v_rear, z.a1, v.speed, v.v_des, v.max_accel)
+						yields = v_out + 0.3 > fr.eta(f_front, z.b0, f.speed, f.v_des, f.max_accel)
+					if yields:
+						worst = maxf(worst, _interaction(v, z.a0 - v_front + JAM_GAP * 0.5, 0.0))
+	return worst
 
-		# 2. High-res CCW circular arc along r_circ
-		var sweep := a_end - a_start
-		var arc_steps := clampi(int(absf(sweep) * 18.0), 8, 48)
-		for s in range(1, arc_steps + 1):
-			var t := float(s) / float(arc_steps)
-			var ang := a_start + sweep * t
-			var p := Vector3(cos(ang) * r_circ, 0.0, sin(ang) * r_circ)
-			arc_len += prev.distance_to(p)
-			pts.append(p)
-			prev = p
+func _exit_interaction(v: SimVehicle) -> float:
+	var out: Variant = _lanes_out.get(v.route.exit_key)
+	if out == null or (out as Array).is_empty():
+		return 0.0
+	var u: SimVehicle = out[out.size() - 1]
+	return _interaction(v, u.rear() - u.route.total_length + v.route.total_length - v.front(), u.speed)
 
-		# 3. Smooth exit curve: p_ring_end -> exit_rim -> exit_yield
-		for s in range(1, 7):
-			var t := float(s) / 6.0
-			var omt := 1.0 - t
-			var p := (omt * omt) * p_ring_end + (2.0 * omt * t) * exit_rim + (t * t) * exit_yield
-			arc_len += prev.distance_to(p)
-			pts.append(p)
-			prev = p
+func _move(v: SimVehicle, target: float, interaction: float, dt: float) -> void:
+	var ratio := v.speed / maxf(0.1, target)
+	var ratio2 := ratio * ratio
+	var a := clampf(v.max_accel * (1.0 - ratio2 * ratio2 - interaction), -MAX_BRAKE, v.max_accel)
+	if interaction < 1.0:
+		a = maxf(a, -v.comfort_decel) # merely above the desired speed: ease off, no hard braking
 
-	pts.append(end_pt)
-	var exit_prog := stop_prog + arc_len
+	if v.speed < 0.1 and a > 0.0 and v.react_timer < v.reaction_delay:
+		v.react_timer += dt
+		a = 0.0
+	elif v.speed >= 0.1:
+		v.react_timer = 0.0
+	a = minf(a, maxf(0.0, v.accel) + JERK_UP * dt)
+	v.accel = a
 
-	return {
-		"points": pts,
-		"stop_progress": stop_prog,
-		"exit_progress": exit_prog,
-		"ring_radius": r_circ
-	}
+	v.prev_progress = v.progress
+	var next_speed := v.speed + a * dt
+	if next_speed <= 0.0:
+		if a < 0.0:
+			v.progress += v.speed * v.speed / (-2.0 * a)
+		v.speed = 0.0
+		v.accel = 0.0
+	else:
+		v.progress += (v.speed + next_speed) * 0.5 * dt
+		v.speed = next_speed
+
+	v.braking = a < -0.7 or v.speed < 0.3
+	delay_rate += 1.0 - minf(1.0, v.speed / maxf(0.1, target))
+	v.is_waiting = v.speed < 0.6 and v.progress < v.route.exit_progress
+	if v.is_waiting:
+		v.wait_time += dt
+		v.had_stop = true
+		waiting_by_dir[v.approach_idx] += 1
+
+# Hand vehicles over to the exit lane once they have left the junction; remove finished ones.
+func _retire(dt: float) -> void:
+	for i in range(_box.size() - 1, -1, -1):
+		var v := _box[i]
+		if v.speed < 0.1 and v.clearance == SimVehicle.Clearance.GRANTED:
+			v.hold_time += dt
+			stalled_time = maxf(stalled_time, v.hold_time)
+		else:
+			v.hold_time = 0.0
+		if v.progress - v.half_len > v.route.exit_progress:
+			_box_remove(v)
+	for lane_key in range(40):
+		var lane: Array = _lanes_in[lane_key]
+		var i := 0
+		while i < lane.size():
+			var v: SimVehicle = lane[i]
+			if v.progress - v.half_len > v.route.exit_progress:
+				lane.remove_at(i)
+				_enter_exit_lane(v)
+			elif v.clearance == SimVehicle.Clearance.NONE and not v.route.free_flow:
+				break # nobody behind the first waiting vehicle can have left
+			else:
+				i += 1
+	for key in _lanes_out:
+		var lane: Array = _lanes_out[key]
+		while not lane.is_empty() and (lane[0] as SimVehicle).progress >= (lane[0] as SimVehicle).route.total_length:
+			_finish(lane.pop_front())
+
+func _enter_exit_lane(v: SimVehicle) -> void:
+	var key := v.route.exit_key
+	if not _lanes_out.has(key):
+		_lanes_out[key] = []
+	var lane: Array = _lanes_out[key]
+	var remaining := v.route.total_length - v.progress
+	var at := lane.size()
+	while at > 0 and (lane[at - 1] as SimVehicle).route.total_length - (lane[at - 1] as SimVehicle).progress > remaining:
+		at -= 1
+	lane.insert(at, v)
+
+func _finish(v: SimVehicle) -> void:
+	v.finished = true
+	active_vehicles.erase(v)
+	_ambulances.erase(v)
+	var y := v.route.pos[v.route.pos.size() / 2].y
+	var travel := sim_time - v.arrival_time
+	vehicle_passed.emit({
+		"wait": v.wait_time,
+		"delay": maxf(0.0, travel - v.route.free_flow_time(v.v_des)),
+		"approach": v.approach_idx,
+		"turn": v.turn_type,
+		"stopped": v.had_stop,
+		"speed_kmh": clampf(v.route.total_length / maxf(0.1, travel) * 3.6, 0.0, 120.0),
+		"level": 1 if y > 2.5 else (-1 if y < -2.5 else 0)
+	})

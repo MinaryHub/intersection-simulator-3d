@@ -3,17 +3,19 @@ class_name DirectionBars
 
 var dir_waits: Array[int] = [0, 0, 0, 0]
 var dir_max_q: Array[int] = [0, 0, 0, 0]
-var dir_avg_wait: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var dir_avg_delay: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var dir_levels: Array[int] = [0, 0, 0, 0] # 0 = free, 1 = queuing, 2 = congested
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	custom_minimum_size = Vector2(240, 82)
 
-func set_data(waits: Array, max_q: Array, avg_w: Array) -> void:
+func set_data(waits: Array, max_q: Array, avg_delay: Array, levels: Array[int]) -> void:
 	for i in range(4):
 		if i < waits.size(): dir_waits[i] = int(waits[i])
 		if i < max_q.size(): dir_max_q[i] = int(max_q[i])
-		if i < avg_w.size(): dir_avg_wait[i] = float(avg_w[i])
+		if i < avg_delay.size(): dir_avg_delay[i] = float(avg_delay[i])
+	dir_levels = levels
 	queue_redraw()
 
 func _draw() -> void:
@@ -63,13 +65,13 @@ func _draw() -> void:
 		if q > 0:
 			var frac := clampf(float(q) / max_scale, 0.0, 1.0)
 			var col := Color(0.18, 0.85, 0.46, 0.95)
-			if q >= 6:
+			if dir_levels[i] == 2:
 				col = Color(0.96, 0.28, 0.24, 0.95)
-			elif q >= 3:
+			elif dir_levels[i] == 1:
 				col = Color(0.98, 0.72, 0.18, 0.95)
 			draw_rect(Rect2(bar_x, by, maxf(3.0, frac * bar_w), bh), col, true)
 
 		# Right-aligned numeric readout: "Q:3 (M8) 12.1s"
 		if font != null:
-			var txt := "%d (M%d) %.1fs" % [q, dir_max_q[i], dir_avg_wait[i]]
+			var txt := "%d (M%d) %.1fs" % [q, dir_max_q[i], dir_avg_delay[i]]
 			draw_string(font, Vector2(bar_x + bar_w + 4.0, ry + row_h * 0.74), txt, HORIZONTAL_ALIGNMENT_RIGHT, stat_w - 2.0, 10, Color(0.86, 0.91, 0.97))

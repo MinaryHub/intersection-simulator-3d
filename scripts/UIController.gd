@@ -1,5 +1,7 @@
 extends Control
 
+const SPEEDS: Array[float] = [0.5, 1.0, 2.0, 4.0, 8.0]
+
 var sim: IntersectionMain
 
 var _is_mobile: bool = false
@@ -48,7 +50,17 @@ var _los_badge_style: StyleBoxFlat
 var lbl_turns: Label
 var lbl_levels: Label
 var lbl_co2: Label
+var lbl_speed_note: Label
 var snap_list_box: VBoxContainer
+var signal_sliders: Dictionary = {}     # "ns" / "ew" / "left" / "yellow" -> HSlider
+var volume_sliders: Array[HSlider] = [] # per approach
+var webster_btn: Button
+var next_phase_btn: Button
+
+# Experiment overlay
+var exp_overlay: ColorRect
+var exp_bar: ProgressBar
+var exp_label: Label
 
 # Reusable theme styles
 var _style_panel: StyleBoxFlat
@@ -68,6 +80,9 @@ func bind_simulation(main_sim: IntersectionMain) -> void:
 	sim = main_sim
 	_init_styles()
 	sim.metrics_sampled.connect(_on_metrics_sampled)
+	sim.run_restarted.connect(_clear_history)
+	sim.experiment_progress.connect(_on_experiment_progress)
+	sim.experiment_finished.connect(_on_experiment_finished)
 	get_viewport().size_changed.connect(_on_viewport_resized)
 	_sync_scale_and_layout(true)
 
@@ -80,6 +95,12 @@ func _on_metrics_sampled(waiting_cnt: float, throughput_pm: float) -> void:
 		_hist_tp.remove_at(0)
 	if is_instance_valid(metrics_graph):
 		metrics_graph.push_sample(waiting_cnt, throughput_pm)
+
+func _clear_history() -> void:
+	_hist_wait.clear()
+	_hist_tp.clear()
+	if is_instance_valid(metrics_graph):
+		metrics_graph.clear_history()
 
 func _init_styles() -> void:
 	var dark_bg := Color(0.07, 0.09, 0.13, 0.88)
@@ -115,10 +136,20 @@ func _init_styles() -> void:
 	_style_slider_fill.content_margin_top = 4
 	_style_slider_fill.content_margin_bottom = 4
 
+	# The default unchecked box is nearly invisible on the dark panels
+	theme = Theme.new()
+	theme.set_icon("unchecked", "CheckBox", _create_box_icon())
+
 	_icon_pause = _create_pause_icon()
 	_icon_play = _create_play_icon()
 	_icon_plus = _create_zoom_icon(true)
 	_icon_minus = _create_zoom_icon(false)
+
+func _create_box_icon() -> ImageTexture:
+	var img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	img.fill_rect(Rect2i(1, 1, 14, 14), Color(0.62, 0.70, 0.80))
+	img.fill_rect(Rect2i(2, 2, 12, 12), Color(0.10, 0.13, 0.18))
+	return ImageTexture.create_from_image(img)
 
 func _create_pause_icon() -> ImageTexture:
 	var s := 18
@@ -287,6 +318,12 @@ func _process(delta: float) -> void:
 func _clear_ui() -> void:
 	for c in get_children():
 		c.queue_free()
+	exp_overlay = null
+	signal_sliders.clear()
+	volume_sliders.clear()
+	webster_btn = null
+	next_phase_btn = null
+	lbl_speed_note = null
 	lane_checkboxes.clear()
 	ns_lane_btns.clear()
 	ew_lane_btns.clear()
@@ -628,7 +665,7 @@ func _build_desktop_ui() -> void:
 	hud.offset_left = -356
 	hud.offset_right = -14
 	hud.offset_top = 12
-	hud.offset_bottom = 266
+	hud.offset_bottom = 224
 	hud.mouse_filter = Control.MOUSE_FILTER_STOP
 	hud.add_theme_stylebox_override("panel", _style_panel)
 	add_child(hud)
@@ -696,7 +733,7 @@ func _build_desktop_ui() -> void:
 	stats_drawer.anchor_bottom = 1.0
 	stats_drawer.offset_left = -356
 	stats_drawer.offset_right = -14
-	stats_drawer.offset_top = 274
+	stats_drawer.offset_top = 236
 	stats_drawer.offset_bottom = -50
 	stats_drawer.mouse_filter = Control.MOUSE_FILTER_STOP
 	stats_drawer.visible = _stats_open
@@ -834,6 +871,31 @@ func _populate_detailed_stats(parent: VBoxContainer, touch: bool) -> void:
 	sec_snap.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0))
 	parent.add_child(sec_snap)
 
+	var exp_row := HBoxContainer.new()
+	exp_row.add_theme_constant_override("separation", 5)
+	parent.add_child(exp_row)
+
+	var cmp_btn := Button.new()
+	cmp_btn.text = Lang.t("btn_compare")
+	cmp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_button(cmp_btn, true, btn_h, fsz)
+	cmp_btn.pressed.connect(func(): sim.start_strategy_comparison())
+	exp_row.add_child(cmp_btn)
+
+	var quick_btn := Button.new()
+	quick_btn.text = Lang.t("btn_quick_run")
+	quick_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_style_button(quick_btn, false, btn_h, fsz)
+	quick_btn.pressed.connect(func(): sim.start_quick_run())
+	exp_row.add_child(quick_btn)
+
+	var exp_note := Label.new()
+	exp_note.text = Lang.t("exp_note") % [ExperimentRunner.REPLICATIONS, ExperimentRunner.MEASURE / 60.0]
+	exp_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	exp_note.add_theme_font_size_override("font_size", fsz - 1)
+	exp_note.add_theme_color_override("font_color", Color(0.62, 0.70, 0.80))
+	parent.add_child(exp_note)
+
 	var btn_row := HBoxContainer.new()
 	btn_row.add_theme_constant_override("separation", 5)
 	parent.add_child(btn_row)
@@ -841,7 +903,7 @@ func _populate_detailed_stats(parent: VBoxContainer, touch: bool) -> void:
 	var save_btn := Button.new()
 	save_btn.text = Lang.t("btn_save_snap")
 	save_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_style_button(save_btn, true, btn_h, fsz)
+	_style_button(save_btn, false, btn_h, fsz)
 	save_btn.pressed.connect(func():
 		sim.save_snapshot()
 		_rebuild_snapshot_list(touch)
@@ -888,15 +950,27 @@ func _rebuild_snapshot_list(touch: bool) -> void:
 		snap_list_box.add_child(empty_lbl)
 		return
 
-	var base: Dictionary = sim.snapshots[0]
-	var base_tp: float = maxf(1.0, float(base["throughput"]))
-	var base_w: float = maxf(0.1, float(base["avg_wait"]))
+	# Live runs and experiments cover different periods, so each is compared with its own kind
+	var first := {}
+	var best := {}
+	var count := {}
+	for i in range(sim.snapshots.size()):
+		var source: String = sim.snapshots[i]["source"]
+		count[source] = int(count.get(source, 0)) + 1
+		if not first.has(source):
+			first[source] = i
+			best[source] = i
+		elif float(sim.snapshots[i]["avg_delay"]) < float(sim.snapshots[best[source]]["avg_delay"]):
+			best[source] = i
 
 	for i in range(sim.snapshots.size()):
 		var s: Dictionary = sim.snapshots[i]
+		var source: String = s["source"]
+		var is_base: bool = first[source] == i
+		var base: Dictionary = sim.snapshots[first[source]]
 		var card := PanelContainer.new()
-		var card_bg := Color(0.11, 0.16, 0.24, 0.88) if i == 0 else Color(0.08, 0.11, 0.16, 0.84)
-		var card_bd := Color(0.32, 0.56, 0.82, 0.75) if i == 0 else Color(0.24, 0.32, 0.44, 0.60)
+		var card_bg := Color(0.11, 0.16, 0.24, 0.88) if is_base else Color(0.08, 0.11, 0.16, 0.84)
+		var card_bd := Color(0.32, 0.56, 0.82, 0.75) if is_base else Color(0.24, 0.32, 0.44, 0.60)
 		card.add_theme_stylebox_override("panel", _make_box(card_bg, card_bd, 6, 8, 4))
 		snap_list_box.add_child(card)
 
@@ -908,11 +982,13 @@ func _rebuild_snapshot_list(touch: bool) -> void:
 		head.add_theme_constant_override("separation", 4)
 		cv.add_child(head)
 
+		var is_best: bool = best[source] == i and count[source] > 1
 		var lbl_name := Label.new()
-		lbl_name.text = "#%d %s" % [i + 1, str(s["label"])]
+		lbl_name.text = "%s#%d %s%s" % ["★ " if is_best else "", i + 1, str(s["label"]), Lang.t("live_tag") if source == "live" else ""]
 		lbl_name.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl_name.clip_text = true
 		lbl_name.add_theme_font_size_override("font_size", fsz + 1)
-		lbl_name.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0))
+		lbl_name.add_theme_color_override("font_color", Color(1.0, 0.88, 0.46) if is_best else Color(0.92, 0.96, 1.0))
 		head.add_child(lbl_name)
 
 		var los_g := str(s["los"])
@@ -922,33 +998,96 @@ func _rebuild_snapshot_list(touch: bool) -> void:
 		lbl_los.add_theme_color_override("font_color", IntersectionMain.get_los_color(los_g))
 		head.add_child(lbl_los)
 
-		var tp := float(s["throughput"])
-		var aw := float(s["avg_wait"])
-		var ns := float(s["nonstop"])
+		var delay_txt := "%.1f" % float(s["avg_delay"])
+		if s.has("delay_sd"):
+			delay_txt += "±%.1f" % float(s["delay_sd"])
 		var detail := Label.new()
-		detail.text = "%.0f/m | %.1fs | P95 %.1fs | NS %.0f%%" % [tp, aw, float(s["p95_wait"]), ns]
+		detail.text = Lang.t("snap_detail") % [delay_txt, float(s["throughput"]), float(s["p95_delay"]), float(s["nonstop_pct"])]
+		detail.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		detail.add_theme_font_size_override("font_size", fsz)
 		detail.add_theme_color_override("font_color", Color(0.78, 0.85, 0.92))
 		cv.add_child(detail)
 
-		if i > 0:
-			var d_tp_pct := ((tp - float(base["throughput"])) / base_tp) * 100.0
-			var d_w_pct := ((aw - float(base["avg_wait"])) / base_w) * 100.0
+		if not is_base:
 			var delta_row := HBoxContainer.new()
 			delta_row.add_theme_constant_override("separation", 8)
 			cv.add_child(delta_row)
+			_add_delta(delta_row, "delta_delay", float(s["avg_delay"]), float(base["avg_delay"]), false, fsz)
+			_add_delta(delta_row, "delta_tp", float(s["throughput"]), float(base["throughput"]), true, fsz)
 
-			var l_dtp := Label.new()
-			l_dtp.text = "ΔTP %+.0f%%" % d_tp_pct
-			l_dtp.add_theme_font_size_override("font_size", fsz)
-			l_dtp.add_theme_color_override("font_color", Color(0.24, 0.90, 0.52) if d_tp_pct >= 0.0 else Color(0.98, 0.42, 0.36))
-			delta_row.add_child(l_dtp)
+func _add_delta(row: HBoxContainer, key: String, value: float, base: float, more_is_better: bool, fsz: int) -> void:
+	var pct := (value - base) / maxf(0.1, base) * 100.0
+	var col := Color(0.70, 0.76, 0.84)
+	if absf(pct) >= 1.0:
+		col = Color(0.24, 0.90, 0.52) if (pct > 0.0) == more_is_better else Color(0.98, 0.42, 0.36)
+	var l := Label.new()
+	l.text = Lang.t(key) % pct
+	l.add_theme_font_size_override("font_size", fsz)
+	l.add_theme_color_override("font_color", col)
+	row.add_child(l)
 
-			var l_dw := Label.new()
-			l_dw.text = "ΔWait %+.0f%%" % d_w_pct
-			l_dw.add_theme_font_size_override("font_size", fsz)
-			l_dw.add_theme_color_override("font_color", Color(0.24, 0.90, 0.52) if d_w_pct <= 0.0 else Color(0.98, 0.42, 0.36))
-			delta_row.add_child(l_dw)
+# ==============================================================================
+# EXPERIMENTS
+# ==============================================================================
+func _on_experiment_progress(fraction: float, label: String) -> void:
+	if not is_instance_valid(exp_overlay):
+		_build_experiment_overlay()
+	exp_bar.value = fraction * 100.0
+	exp_label.text = label
+
+func _on_experiment_finished() -> void:
+	if is_instance_valid(exp_overlay):
+		exp_overlay.queue_free()
+	exp_overlay = null
+	if _is_mobile:
+		_select_mobile_tab(mobile_tab_pages.size() - 1)
+	elif not _stats_open:
+		_on_toggle_stats_drawer()
+	_rebuild_snapshot_list(_is_mobile)
+
+func _build_experiment_overlay() -> void:
+	exp_overlay = ColorRect.new()
+	exp_overlay.color = Color(0.02, 0.03, 0.05, 0.62)
+	exp_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	exp_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(exp_overlay)
+
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	exp_overlay.add_child(center)
+
+	var box := PanelContainer.new()
+	box.custom_minimum_size.x = 320
+	box.add_theme_stylebox_override("panel", _make_box(Color(0.07, 0.09, 0.13, 0.97), Color(0.32, 0.56, 0.82, 0.9), 12, 18, 16))
+	center.add_child(box)
+
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 10)
+	box.add_child(v)
+
+	var title := Label.new()
+	title.text = Lang.t("exp_title")
+	title.add_theme_font_size_override("font_size", 16)
+	v.add_child(title)
+
+	exp_label = Label.new()
+	exp_label.clip_text = true
+	exp_label.add_theme_font_size_override("font_size", 13)
+	exp_label.add_theme_color_override("font_color", Color(0.55, 0.88, 1.0))
+	v.add_child(exp_label)
+
+	exp_bar = ProgressBar.new()
+	exp_bar.custom_minimum_size.y = 22
+	exp_bar.add_theme_font_size_override("font_size", 12)
+	exp_bar.add_theme_stylebox_override("background", _style_slider_bg)
+	exp_bar.add_theme_stylebox_override("fill", _style_slider_fill)
+	v.add_child(exp_bar)
+
+	var cancel := Button.new()
+	cancel.text = Lang.t("exp_cancel")
+	_style_button(cancel, false, 38, 13)
+	cancel.pressed.connect(func(): sim.cancel_experiment())
+	v.add_child(cancel)
 
 # ==============================================================================
 # SHARED CONTROL BUILDERS
@@ -1073,10 +1212,6 @@ func _populate_sim_camera_controls(parent: VBoxContainer, touch: bool) -> void:
 	_style_button(reset_btn, false, btn_h, fsz)
 	reset_btn.pressed.connect(func():
 		sim.reset_simulation()
-		_hist_wait.clear()
-		_hist_tp.clear()
-		if is_instance_valid(metrics_graph):
-			metrics_graph.clear_history()
 	)
 	sim_row.add_child(reset_btn)
 
@@ -1089,11 +1224,10 @@ func _populate_sim_camera_controls(parent: VBoxContainer, touch: bool) -> void:
 	speed_row.add_child(sp_lbl)
 
 	speed_btns.clear()
-	var speeds := [0.5, 1.0, 2.0, 4.0]
-	for sp in speeds:
+	for sp in SPEEDS:
 		var sp_val: float = float(sp)
 		var b := Button.new()
-		b.text = "%sx" % str(sp_val)
+		b.text = "%s×" % String.num(sp_val)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		_style_button(b, absf(sim.sim_speed - sp_val) < 0.05, btn_h, fsz)
 		b.pressed.connect(func():
@@ -1102,6 +1236,33 @@ func _populate_sim_camera_controls(parent: VBoxContainer, touch: bool) -> void:
 		)
 		speed_row.add_child(b)
 		speed_btns.append(b)
+
+	lbl_speed_note = Label.new()
+	lbl_speed_note.visible = false
+	lbl_speed_note.add_theme_font_size_override("font_size", fsz - 1)
+	lbl_speed_note.add_theme_color_override("font_color", Color(0.98, 0.82, 0.36))
+	parent.add_child(lbl_speed_note)
+
+	var seed_row := HBoxContainer.new()
+	seed_row.add_theme_constant_override("separation", 5)
+	parent.add_child(seed_row)
+	var seed_lbl := Label.new()
+	seed_lbl.text = Lang.t("seed_lbl") % sim.spawner.random_seed
+	seed_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	seed_lbl.add_theme_font_size_override("font_size", fsz)
+	seed_row.add_child(seed_lbl)
+	var seed_actions := {"◀": func() -> int: return maxi(1, sim.spawner.random_seed - 1), "▶": func() -> int: return sim.spawner.random_seed + 1, Lang.t("seed_new"): func() -> int: return randi_range(1, 9999)}
+	for key: String in seed_actions:
+		var next_seed: Callable = seed_actions[key]
+		var sb := Button.new()
+		sb.text = key
+		sb.custom_minimum_size.x = 44 if touch else 34
+		_style_button(sb, false, btn_h, fsz)
+		sb.pressed.connect(func():
+			sim.set_random_seed(next_seed.call())
+			seed_lbl.text = Lang.t("seed_lbl") % sim.spawner.random_seed
+		)
+		seed_row.add_child(sb)
 
 	var cam_row := HBoxContainer.new()
 	cam_row.add_theme_constant_override("separation", 5)
@@ -1167,6 +1328,14 @@ func _populate_sim_camera_controls(parent: VBoxContainer, touch: bool) -> void:
 	cong_cb.toggled.connect(func(pressed: bool): sim.set_congestion_overlay(pressed))
 	parent.add_child(cong_cb)
 
+	var quality_cb := CheckBox.new()
+	quality_cb.text = Lang.t("auto_quality")
+	quality_cb.button_pressed = sim.auto_quality
+	quality_cb.custom_minimum_size.y = 36 if touch else 24
+	quality_cb.add_theme_font_size_override("font_size", fsz)
+	quality_cb.toggled.connect(func(pressed: bool): sim.set_auto_quality(pressed))
+	parent.add_child(quality_cb)
+
 	if touch:
 		var pc_btn := Button.new()
 		pc_btn.text = Lang.t("pc_ui")
@@ -1182,9 +1351,8 @@ func _populate_sim_camera_controls(parent: VBoxContainer, touch: bool) -> void:
 		parent.add_child(tip)
 
 func _refresh_speed_button_styles(btn_h: int, fsz: int) -> void:
-	var speeds := [0.5, 1.0, 2.0, 4.0]
-	for i in range(min(speed_btns.size(), speeds.size())):
-		_style_button(speed_btns[i], absf(sim.sim_speed - float(speeds[i])) < 0.05, btn_h, fsz)
+	for i in range(speed_btns.size()):
+		_style_button(speed_btns[i], absf(sim.sim_speed - SPEEDS[i]) < 0.05, btn_h, fsz)
 
 func _refresh_time_button_styles(btn_h: int, fsz: int) -> void:
 	var tod_modes := [RoadBuilder.TimeOfDay.DAY, RoadBuilder.TimeOfDay.SUNSET, RoadBuilder.TimeOfDay.NIGHT]
@@ -1267,10 +1435,12 @@ func _populate_lane_controls(parent: VBoxContainer, touch: bool) -> void:
 	_add_int_slider(parent, Lang.t("ns_lanes"), 1, 10, sim.spawner.ns_lanes, Lang.t("lane_unit"), touch, func(val: int):
 		sim.set_ns_lanes(val)
 		_update_lane_checkbox_visibility()
+		_update_volume_ranges()
 	)
 	_add_int_slider(parent, Lang.t("ew_lanes"), 1, 10, sim.spawner.ew_lanes, Lang.t("lane_unit"), touch, func(val: int):
 		sim.set_ew_lanes(val)
 		_update_lane_checkbox_visibility()
+		_update_volume_ranges()
 	)
 
 	var lane_open_lbl := Label.new()
@@ -1354,27 +1524,31 @@ func _add_int_slider(parent: VBoxContainer, label_text: String, min_v: int, max_
 	row.add_child(sl)
 
 func _populate_traffic_controls(parent: VBoxContainer, touch: bool) -> void:
-	_add_slider(parent, Lang.t("vol_global"), 0.0, 3.0, 0.1, sim.spawner.global_traffic_rate, "x", touch, func(val: float):
+	_add_slider(parent, Lang.t("vol_global"), 0.0, 2.0, 0.05, sim.spawner.global_traffic_rate, "×", touch, func(val: float):
 		sim.spawner.global_traffic_rate = val
 	)
-	_add_slider(parent, Lang.t("vol_ns"), 0.0, 2.0, 0.1, sim.spawner.dir_traffic_mult[0], "x", touch, func(val: float):
-		sim.spawner.dir_traffic_mult[0] = val
-	)
-	_add_slider(parent, Lang.t("vol_sn"), 0.0, 2.0, 0.1, sim.spawner.dir_traffic_mult[1], "x", touch, func(val: float):
-		sim.spawner.dir_traffic_mult[1] = val
-	)
-	_add_slider(parent, Lang.t("vol_ew"), 0.0, 2.0, 0.1, sim.spawner.dir_traffic_mult[2], "x", touch, func(val: float):
-		sim.spawner.dir_traffic_mult[2] = val
-	)
-	_add_slider(parent, Lang.t("vol_we"), 0.0, 2.0, 0.1, sim.spawner.dir_traffic_mult[3], "x", touch, func(val: float):
-		sim.spawner.dir_traffic_mult[3] = val
-	)
+	volume_sliders.clear()
+	var vol_keys := ["vol_ns", "vol_sn", "vol_ew", "vol_we"]
+	for a in range(4):
+		var app := a
+		volume_sliders.append(_add_slider(parent, Lang.t(vol_keys[a]), 0.0, _volume_limit(a), 50.0, sim.spawner.volumes[a], Lang.t("unit_vph"), touch, func(val: float):
+			sim.spawner.volumes[app] = val
+		))
 	_add_slider(parent, Lang.t("ratio_left"), 0.0, 60.0, 2.0, sim.spawner.left_turn_ratio * 100.0, "%", touch, func(val: float):
 		sim.spawner.left_turn_ratio = val / 100.0
 	)
-	_add_slider(parent, Lang.t("ratio_right"), 0.0, 50.0, 2.0, sim.spawner.right_turn_ratio * 100.0, "%", touch, func(val: float):
+	_add_slider(parent, Lang.t("ratio_right"), 0.0, 40.0, 2.0, sim.spawner.right_turn_ratio * 100.0, "%", touch, func(val: float):
 		sim.spawner.right_turn_ratio = val / 100.0
 	)
+
+# Up to roughly twice what a signal can serve with this many lanes
+func _volume_limit(approach: int) -> float:
+	var lanes := sim.spawner.ns_lanes if approach < 2 else sim.spawner.ew_lanes
+	return maxf(float(lanes) * 1000.0, ceilf(sim.spawner.volumes[approach] / 500.0) * 500.0)
+
+func _update_volume_ranges() -> void:
+	for a in range(volume_sliders.size()):
+		volume_sliders[a].max_value = _volume_limit(a)
 
 func _populate_signal_controls(parent: VBoxContainer, touch: bool) -> void:
 	var btn_h := 42 if touch else 32
@@ -1411,27 +1585,63 @@ func _populate_signal_controls(parent: VBoxContainer, touch: bool) -> void:
 	mode_opt.item_selected.connect(func(idx: int):
 		var id := mode_opt.get_item_id(idx)
 		sim.traffic_ctrl.set_mode(id as TrafficController.SignalMode)
+		_refresh_signal_controls()
 	)
 	parent.add_child(mode_opt)
 
-	_add_slider(parent, Lang.t("dur_ns"), 2.0, 20.0, 0.5, sim.traffic_ctrl.ns_green_duration, sec, touch, func(val: float):
-		sim.traffic_ctrl.ns_green_duration = val
-	)
-	_add_slider(parent, Lang.t("dur_ew"), 2.0, 20.0, 0.5, sim.traffic_ctrl.ew_green_duration, sec, touch, func(val: float):
-		sim.traffic_ctrl.ew_green_duration = val
-	)
-	_add_slider(parent, Lang.t("dur_left"), 2.0, 12.0, 0.5, sim.traffic_ctrl.left_green_duration, sec, touch, func(val: float):
-		sim.traffic_ctrl.left_green_duration = val
-	)
-	_add_slider(parent, Lang.t("dur_yellow"), 1.0, 5.0, 0.5, sim.traffic_ctrl.yellow_duration, sec, touch, func(val: float):
-		sim.traffic_ctrl.yellow_duration = val
-	)
+	var ctrl := sim.traffic_ctrl
+	signal_sliders = {
+		"ns": _add_slider(parent, Lang.t("dur_ns"), 5.0, 90.0, 0.5, ctrl.ns_green_duration, sec, touch, func(val: float): ctrl.ns_green_duration = val),
+		"ew": _add_slider(parent, Lang.t("dur_ew"), 5.0, 90.0, 0.5, ctrl.ew_green_duration, sec, touch, func(val: float): ctrl.ew_green_duration = val),
+		"left": _add_slider(parent, Lang.t("dur_left"), 5.0, 40.0, 0.5, ctrl.left_green_duration, sec, touch, func(val: float): ctrl.left_green_duration = val),
+		"yellow": _add_slider(parent, Lang.t("dur_yellow"), 2.0, 5.0, 0.5, ctrl.yellow_duration, sec, touch, func(val: float): ctrl.yellow_duration = val)
+	}
 
-	var next_phase_btn := Button.new()
+	webster_btn = Button.new()
+	webster_btn.text = Lang.t("btn_webster")
+	webster_btn.tooltip_text = Lang.t("tip_webster")
+	_style_button(webster_btn, false, btn_h, fsz)
+	webster_btn.pressed.connect(func():
+		sim.optimize_signal_timing()
+		signal_sliders["ns"].value = ctrl.ns_green_duration
+		signal_sliders["ew"].value = ctrl.ew_green_duration
+		signal_sliders["left"].value = ctrl.left_green_duration
+	)
+	parent.add_child(webster_btn)
+
+	next_phase_btn = Button.new()
 	next_phase_btn.text = Lang.t("btn_next_phase")
 	_style_button(next_phase_btn, false, btn_h, fsz)
-	next_phase_btn.pressed.connect(func(): sim.traffic_ctrl.force_next_phase())
+	next_phase_btn.pressed.connect(func(): ctrl.force_next_phase())
 	parent.add_child(next_phase_btn)
+
+	var rtor_cb := CheckBox.new()
+	rtor_cb.text = Lang.t("rtor")
+	rtor_cb.button_pressed = ctrl.right_on_red
+	rtor_cb.custom_minimum_size.y = 38 if touch else 26
+	rtor_cb.add_theme_font_size_override("font_size", fsz - 1)
+	rtor_cb.toggled.connect(func(pressed: bool): ctrl.right_on_red = pressed)
+	parent.add_child(rtor_cb)
+	_refresh_signal_controls()
+
+# Only offer what has an effect in the selected mode.
+func _refresh_signal_controls() -> void:
+	var mode := sim.traffic_ctrl.mode
+	var fixed := mode == TrafficController.SignalMode.TWO_PHASE or mode == TrafficController.SignalMode.FOUR_PHASE
+	var cycling := fixed or mode == TrafficController.SignalMode.SMART_ADAPTIVE
+	_set_enabled(signal_sliders.get("ns"), fixed)
+	_set_enabled(signal_sliders.get("ew"), fixed)
+	_set_enabled(signal_sliders.get("left"), mode == TrafficController.SignalMode.FOUR_PHASE)
+	_set_enabled(signal_sliders.get("yellow"), cycling)
+	for btn: Button in [webster_btn, next_phase_btn]:
+		if is_instance_valid(btn):
+			btn.disabled = not (fixed if btn == webster_btn else cycling)
+			btn.modulate.a = 0.4 if btn.disabled else 1.0
+
+func _set_enabled(sl: HSlider, on: bool) -> void:
+	if is_instance_valid(sl):
+		sl.editable = on
+		sl.get_parent().modulate.a = 1.0 if on else 0.4
 
 func _add_section_header(parent: VBoxContainer, text: String) -> void:
 	var sep := HSeparator.new()
@@ -1442,8 +1652,9 @@ func _add_section_header(parent: VBoxContainer, text: String) -> void:
 	lbl.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0))
 	parent.add_child(lbl)
 
-func _add_slider(parent: VBoxContainer, label_text: String, min_v: float, max_v: float, step_v: float, init_v: float, suffix: String, touch: bool, cb: Callable) -> void:
+func _add_slider(parent: VBoxContainer, label_text: String, min_v: float, max_v: float, step_v: float, init_v: float, suffix: String, touch: bool, cb: Callable) -> HSlider:
 	var fsz := 14 if touch else 12
+	var fmt := "%.0f%s" if step_v >= 1.0 else ("%.1f%s" if step_v >= 0.1 else "%.2f%s")
 	var row := VBoxContainer.new()
 	row.add_theme_constant_override("separation", 3 if touch else 2)
 	parent.add_child(row)
@@ -1458,7 +1669,7 @@ func _add_slider(parent: VBoxContainer, label_text: String, min_v: float, max_v:
 	head.add_child(l)
 
 	var val_lbl := Label.new()
-	val_lbl.text = "%.1f%s" % [init_v, suffix]
+	val_lbl.text = fmt % [init_v, suffix]
 	val_lbl.add_theme_font_size_override("font_size", fsz)
 	val_lbl.add_theme_color_override("font_color", Color(0.96, 0.86, 0.44))
 	head.add_child(val_lbl)
@@ -1473,10 +1684,11 @@ func _add_slider(parent: VBoxContainer, label_text: String, min_v: float, max_v:
 	sl.add_theme_stylebox_override("grabber_area", _style_slider_fill)
 	sl.add_theme_stylebox_override("grabber_area_highlight", _style_slider_fill)
 	sl.value_changed.connect(func(v: float):
-		val_lbl.text = "%.1f%s" % [v, suffix]
+		val_lbl.text = fmt % [v, suffix]
 		cb.call(v)
 	)
 	row.add_child(sl)
+	return sl
 
 func _update_lane_checkbox_visibility() -> void:
 	var max_l := maxi(sim.spawner.ns_lanes, sim.spawner.ew_lanes)
@@ -1507,8 +1719,10 @@ func _refresh_metrics() -> void:
 	var is_em: bool = m["emergency"]
 	lbl_phase.add_theme_color_override("font_color", Color(1.0, 0.42, 0.36) if is_em else Color(0.55, 0.88, 1.0))
 
-	var los_grade: String = str(m["los"])
-	var los_col := IntersectionMain.get_los_color(los_grade)
+	# Too early to grade: hardly anyone has been through the junction yet
+	var los_known := float(m["t"]) >= 30.0
+	var los_grade: String = str(m["los"]) if los_known else "–"
+	var los_col := IntersectionMain.get_los_color(los_grade) if los_known else Color(0.70, 0.76, 0.84)
 	if is_instance_valid(los_badge_lbl):
 		los_badge_lbl.text = "LOS %s" % los_grade
 		los_badge_lbl.add_theme_color_override("font_color", los_col)
@@ -1524,25 +1738,27 @@ func _refresh_metrics() -> void:
 	if _is_mobile:
 		if is_instance_valid(lbl_counts):
 			lbl_counts.text = Lang.t("hud_mobile_stats") % [
-				los_grade, m["active"], m["waiting"], m["throughput"], m["avg_wait_60s"]
+				los_grade, m["active"], int(m["waiting"]) + int(m["entry_queue"]), m["throughput"], m["avg_delay"]
 			]
 	else:
 		if is_instance_valid(lbl_counts):
-			lbl_counts.text = Lang.t("hud_counts_pc") % [m["active"], m["waiting"]]
+			lbl_counts.text = Lang.t("hud_counts_pc") % [m["active"], m["waiting"], m["entry_queue"]]
 		if is_instance_valid(lbl_perf):
-			lbl_perf.text = Lang.t("hud_perf_pc") % [
-				m["passed"], m["throughput"], m["avg_wait_60s"]
-			]
+			lbl_perf.text = Lang.t("hud_perf_pc") % [m["avg_delay"], m["throughput"], m["arrival_rate"]]
 		if is_instance_valid(lbl_perf2):
 			lbl_perf2.text = Lang.t("hud_perf_pc2") % [
-				m["p95_wait"], m["avg_speed_kmh"], m["nonstop_pct"]
+				m["passed"], m["p95_delay"], m["avg_speed_kmh"], m["nonstop_pct"]
 			]
 
+	if is_instance_valid(lbl_speed_note):
+		lbl_speed_note.visible = not sim.paused and sim.actual_speed < sim.sim_speed * 0.85
+		lbl_speed_note.text = Lang.t("speed_note") % sim.actual_speed
+
 	if is_instance_valid(dir_bars):
-		dir_bars.set_data(m["dir_waits"], m["dir_max_queue"], m["dir_avg_wait"])
+		dir_bars.set_data(m["dir_waits"], m["dir_max_queue"], m["dir_avg_delay"], sim.congestion_levels())
 
 	if is_instance_valid(lbl_turns):
-		var tw: Array = m["turn_avg_wait"]
+		var tw: Array = m["turn_avg_delay"]
 		lbl_turns.text = Lang.t("stat_turns") % [float(tw[0]), float(tw[1]), float(tw[2])]
 
 	if is_instance_valid(lbl_levels):
@@ -1561,4 +1777,4 @@ func _refresh_metrics() -> void:
 			lbl_levels.text = Lang.t("stat_levels") % [0.0, 0.0, 0.0]
 
 	if is_instance_valid(lbl_co2):
-		lbl_co2.text = Lang.t("stat_co2") % [float(m["idle_co2_kgh"]), float(m["max_wait"])]
+		lbl_co2.text = Lang.t("stat_co2") % [float(m["idle_co2_kgh"]), float(m["max_delay"])]

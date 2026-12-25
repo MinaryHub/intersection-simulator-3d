@@ -266,23 +266,18 @@ func set_time_of_day(mode: TimeOfDay) -> void:
 			lamp_bulb_mat.emission_energy_multiplier = 2.8
 			tunnel_light_mat.emission_energy_multiplier = 3.2
 
-func update_congestion(dir_wait_counts: Array[int]) -> void:
-	for i in range(min(congestion_bars.size(), dir_wait_counts.size())):
+# levels: per approach, 0 = free, 1 = queuing, 2 = congested
+func update_congestion(levels: Array[int]) -> void:
+	for i in range(min(congestion_bars.size(), levels.size())):
 		var bar := congestion_bars[i]
 		if not is_instance_valid(bar):
 			continue
 		bar.visible = congestion_overlay_enabled
-		if not congestion_overlay_enabled:
-			continue
-		var w_cnt := dir_wait_counts[i]
-		var col := Color(0.14, 0.85, 0.42)
-		if w_cnt >= 6:
-			col = Color(0.98, 0.22, 0.18)
-		elif w_cnt >= 3:
-			col = Color(0.98, 0.74, 0.14)
+		var col: Color = [Color(0.14, 0.85, 0.42), Color(0.98, 0.74, 0.14), Color(0.98, 0.22, 0.18)][levels[i]]
 		var m := congestion_mats[i]
-		m.albedo_color = col
-		m.emission = col
+		if m.albedo_color != col:
+			m.albedo_color = col
+			m.emission = col
 
 func rebuild(ns_lanes: int, ew_lanes: int, lane_enabled: Array[bool], approach_enabled: Array[bool], itype: IntersectionType = IntersectionType.SIGNALIZED) -> void:
 	intersection_type = itype
